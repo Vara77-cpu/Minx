@@ -2,10 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import dynamic from "next/dynamic";
-
-import { useRouter } from "next/navigation";
-
 import { supabase } from "@/lib/supabase";
 
 import {
@@ -18,11 +14,15 @@ import {
 
   Check,
 
+  MessageCircle,
+  LogOut,
+  UserRound,
+
+  Send,
+
   ChevronDown,
 
   Heart,
-
-  LogOut,
 
   MapPin,
 
@@ -30,7 +30,6 @@ import {
 
   Search,
 
-  ShieldCheck,
 
   SlidersHorizontal,
 
@@ -38,79 +37,23 @@ import {
 
   Tag,
 
-  UserRound,
-
   X,
 
   Zap,
 
 } from "lucide-react";
 
-import { getListings, type MinxListing } from "@/lib/api";
-
-type RazorpaySuccessResponse = {
-  razorpay_payment_id: string;
-  razorpay_order_id: string;
-  razorpay_signature: string;
-};
-
-type RazorpayOptions = {
-  key: string;
-  amount: number;
-  currency: string;
-  name: string;
-  description: string;
-  order_id: string;
-  theme?: { color?: string };
-  prefill?: { email?: string };
-  config?: {
-    display?: {
-      blocks?: {
-        upi?: {
-          name: string;
-          instruments: { method: "upi" }[];
-        };
-      };
-      sequence?: string[];
-      preferences?: {
-        show_default_blocks?: boolean;
-      };
-    };
-  };
-  modal?: { ondismiss?: () => void };
-  handler: (
-    response: RazorpaySuccessResponse
-  ) => void | Promise<void>;
-};
-
-type RazorpayInstance = {
-  open: () => void;
-  on: (event: "payment.failed", handler: (response: { error?: { description?: string; reason?: string } }) => void) => void;
-};
-
-declare global {
-  interface Window {
-    Razorpay?: new (options: RazorpayOptions) => RazorpayInstance;
-  }
-}
-
-const HeroScene = dynamic(() => import("@/components/HeroScene"), {
-
-  ssr: false,
-
-  loading: () => <div className="hero-scene scene-loading" />,
-
-});
+import type { MinxListing } from "@/lib/api";
 
 const categories = [
 
-  { name: "Mobiles", icon: "📱", count: "2.4k listings", id: "mobiles" },
+  { name: "Mobiles", icon: "📱", count: "Phones & accessories", id: "mobiles" },
 
-  { name: "Electronics", icon: "🎧", count: "1.8k listings", id: "electronics" },
+  { name: "Electronics", icon: "🎧", count: "Audio, TVs & gadgets", id: "electronics" },
 
-  { name: "Vehicles", icon: "🏍️", count: "960 listings", id: "vehicles" },
+  { name: "Vehicles", icon: "🏍️", count: "Cars, bikes & more", id: "vehicles" },
 
-  { name: "Fashion", icon: "👟", count: "1.2k listings", id: "fashion" },
+  { name: "Fashion", icon: "👟", count: "Clothing & footwear", id: "fashion" },
 
   {
 
@@ -118,13 +61,13 @@ const categories = [
 
     icon: "🛋️",
 
-    count: "840 listings",
+    count: "Furniture & decor",
 
     id: "home-living",
 
   },
 
-  { name: "Gaming", icon: "🎮", count: "620 listings", id: "gaming" },
+  { name: "Gaming", icon: "🎮", count: "Consoles & gaming gear", id: "gaming" },
 
 ];
 
@@ -142,9 +85,55 @@ const formatPrice = (price: number) =>
 
   }).format(price);
 
-export default function HomePage() {
+type MinxChatMessage = {
 
-  const router = useRouter();
+  id: string;
+
+  sender_id: string;
+
+  body: string;
+
+  created_at: string | null;
+
+  is_mine: boolean;
+
+};
+
+type RazorpaySuccess = {
+
+  razorpay_order_id: string;
+
+  razorpay_payment_id: string;
+
+  razorpay_signature: string;
+
+};
+
+declare global {
+
+  interface Window {
+
+    Razorpay?: new (options: Record<string, unknown>) => {
+
+      open: () => void;
+
+      on: (event: string, callback: (response: { error?: { description?: string } }) => void) => void;
+
+    };
+
+  }
+
+}
+
+async function getSupabaseAccessToken(): Promise<string> {
+  const { data: { session }, error } = await supabase.auth.getSession();
+  if (error || !session?.access_token) {
+    throw new Error("Please sign in to continue.");
+  }
+  return session.access_token;
+}
+
+export default function HomePage() {
 
   const [search, setSearch] = useState("");
 
@@ -160,13 +149,31 @@ export default function HomePage() {
 
   const [apiError, setApiError] = useState("");
 
+  const [authUserEmail, setAuthUserEmail] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
   const [phraseIndex, setPhraseIndex] = useState(0);
 
-  const [authUserEmail, setAuthUserEmail] = useState<string | null>(null);
+  const [heroVideoOpen, setHeroVideoOpen] = useState(false);
 
-  const [authReady, setAuthReady] = useState(false);
+  const heroVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  const [signingOut, setSigningOut] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+
+  const [chatLoading, setChatLoading] = useState(false);
+
+  const [chatSending, setChatSending] = useState(false);
+
+  const [chatError, setChatError] = useState("");
+
+  const [chatConversationId, setChatConversationId] = useState("");
+
+  const [chatMessages, setChatMessages] = useState<MinxChatMessage[]>([]);
+
+  const [chatDraft, setChatDraft] = useState("");
+
+  const [chatListingTitle, setChatListingTitle] = useState("");
 
   const [sellFormOpen, setSellFormOpen] = useState(false);
 
@@ -174,9 +181,9 @@ export default function HomePage() {
 
   const [sellMessage, setSellMessage] = useState("");
 
-  const [selectedImages, setSelectedImages] = useState<File[]>([]);
+  const [selectedImage, setSelectedImage] = useState<File | null>(null);
 
-  const [imagePreviews, setImagePreviews] = useState<string[]>([]);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -188,116 +195,107 @@ export default function HomePage() {
 
   }, []);
 
-  const clearSelectedImages = useCallback(() => {
-    setSelectedImages([]);
-    setImagePreviews((currentPreviews) => {
-      currentPreviews.forEach((preview) => URL.revokeObjectURL(preview));
-      return [];
-    });
-    if (imageInputRef.current) imageInputRef.current.value = "";
-  }, []);
+  const clearSelectedImage = useCallback(() => {
 
-  const closeSellForm = useCallback(() => {
-    if (sellSubmitting) return;
-    setSellFormOpen(false);
-    setSellMessage("");
-    clearSelectedImages();
-  }, [sellSubmitting, clearSelectedImages]);
+    setSelectedImage(null);
 
-  useEffect(() => {
+    setImagePreview((currentPreview) => {
 
-    let mounted = true;
+      if (currentPreview) {
 
-    const syncAuthUser = async () => {
-
-      const {
-
-        data: { session },
-
-        error,
-
-      } = await supabase.auth.getSession();
-
-      if (!mounted) return;
-
-      if (error) {
-
-        setAuthUserEmail(null);
-
-      } else {
-
-        setAuthUserEmail(session?.user?.email ?? null);
+        URL.revokeObjectURL(currentPreview);
 
       }
 
-      setAuthReady(true);
-
-    };
-
-    void syncAuthUser();
-
-    const {
-
-      data: { subscription },
-
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-
-      setAuthUserEmail(session?.user?.email ?? null);
-
-      setAuthReady(true);
+      return null;
 
     });
 
-    return () => {
+    if (imageInputRef.current) {
 
-      mounted = false;
-
-      subscription.unsubscribe();
-
-    };
-
-  }, []);
-
-  async function handleSignOut() {
-
-    if (signingOut) return;
-
-    setSigningOut(true);
-
-    try {
-
-      const { error } = await supabase.auth.signOut();
-
-      if (error) throw error;
-
-      setAuthUserEmail(null);
-
-      setMenuOpen(false);
-
-      setSellMessage("");
-
-      router.push("/");
-
-      router.refresh();
-
-    } catch (error) {
-
-      window.alert(
-
-        error instanceof Error
-
-          ? error.message
-
-          : "Unable to log out. Please try again.",
-
-      );
-
-    } finally {
-
-      setSigningOut(false);
+      imageInputRef.current.value = "";
 
     }
 
+  }, []);
+
+  useEffect(() => {
+    if (!heroVideoOpen) return;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    function handleHeroVideoEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") setHeroVideoOpen(false);
+    }
+
+    window.addEventListener("keydown", handleHeroVideoEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener("keydown", handleHeroVideoEscape);
+    };
+  }, [heroVideoOpen]);
+
+  useEffect(() => {
+    const inlineVideo = heroVideoRef.current;
+    if (!inlineVideo) return;
+
+    if (heroVideoOpen) {
+      inlineVideo.pause();
+      return;
+    }
+
+    void inlineVideo.play().catch(() => {
+      // Muted autoplay can be restricted by browser settings; the poster remains visible.
+    });
+  }, [heroVideoOpen]);
+
+  const closeSellForm = useCallback(() => {
+
+    if (sellSubmitting) return;
+
+    setSellFormOpen(false);
+
+    setSellMessage("");
+
+    clearSelectedImage();
+
+  }, [sellSubmitting, clearSelectedImage]);
+
+  useEffect(() => {
+    let mounted = true;
+    const syncSession = async () => {
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (!mounted) return;
+      setAuthUserEmail(error ? null : session?.user?.email ?? null);
+      setAuthReady(true);
+    };
+    void syncSession();
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!mounted) return;
+      setAuthUserEmail(session?.user?.email ?? null);
+      setAuthReady(true);
+    });
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      setAuthUserEmail(null);
+      setMenuOpen(false);
+      window.location.assign("/");
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Unable to sign out.");
+    } finally {
+      setSigningOut(false);
+    }
   }
 
   useEffect(() => {
@@ -328,7 +326,7 @@ export default function HomePage() {
 
         setSellMessage("");
 
-        clearSelectedImages();
+        clearSelectedImage();
 
       }
 
@@ -344,13 +342,21 @@ export default function HomePage() {
 
     };
 
-  }, [sellFormOpen, sellSubmitting, clearSelectedImages]);
+  }, [sellFormOpen, sellSubmitting, clearSelectedImage]);
 
   useEffect(() => {
+
     return () => {
-      imagePreviews.forEach((preview) => URL.revokeObjectURL(preview));
+
+      if (imagePreview) {
+
+        URL.revokeObjectURL(imagePreview);
+
+      }
+
     };
-  }, [imagePreviews]);
+
+  }, [imagePreview]);
 
   const loadProducts = useCallback(async () => {
 
@@ -360,9 +366,17 @@ export default function HomePage() {
 
     try {
 
-      const response = await getListings({ limit: 100 });
-
-      setProducts(response.items);
+      const apiUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+      const response = await fetch(`${apiUrl}/api/listings?limit=100`, {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(typeof payload?.detail === "string" ? payload.detail : "Unable to load marketplace listings.");
+      }
+      const items = Array.isArray(payload) ? payload : Array.isArray(payload?.items) ? payload.items : [];
+      setProducts(items as MinxListing[]);
 
     } catch (error) {
 
@@ -445,246 +459,447 @@ export default function HomePage() {
   }
 
   function handleImageChange(event: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []);
-    if (!files.length) return;
+
+    const file = event.target.files?.[0];
+
+    if (!file) return;
 
     const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
-    if (files.length > 6) {
-      setSellMessage("Choose a maximum of 6 product photos.");
+
+    if (!allowedTypes.includes(file.type)) {
+
+      setSellMessage("Choose a JPG, PNG, or WebP image.");
+
       event.target.value = "";
+
       return;
-    }
-    const invalidFile = files.find((file) => !allowedTypes.includes(file.type));
-    if (invalidFile) {
-      setSellMessage("Choose JPG, PNG, or WebP images only.");
-      event.target.value = "";
-      return;
-    }
-    const oversizedFile = files.find((file) => file.size > 5 * 1024 * 1024);
-    if (oversizedFile) {
-      setSellMessage("Each image must be 5 MB or less.");
-      event.target.value = "";
-      return;
+
     }
 
-    imagePreviews.forEach((preview) => URL.revokeObjectURL(preview));
-    setSelectedImages(files);
-    setImagePreviews(files.map((file) => URL.createObjectURL(file)));
+    if (file.size > 5 * 1024 * 1024) {
+
+      setSellMessage("Image size must be 5 MB or less.");
+
+      event.target.value = "";
+
+      return;
+
+    }
+
+    if (imagePreview) {
+
+      URL.revokeObjectURL(imagePreview);
+
+    }
+
+    setSelectedImage(file);
+
+    setImagePreview(URL.createObjectURL(file));
+
     setSellMessage("");
+
   }
 
-  async function handleSellSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function handleSellSubmit(
+
+    event: React.FormEvent<HTMLFormElement>,
+
+  ) {
+
     event.preventDefault();
+
     if (sellSubmitting) return;
 
     const form = event.currentTarget;
+
     if (!form.reportValidity()) return;
 
-    const formData = new FormData(form);
-    const listing = {
-      title: String(formData.get("title") ?? "").trim(),
-      category_id: String(formData.get("category_id") ?? ""),
-      price: Number(formData.get("price")),
-      condition: String(formData.get("condition") ?? "Good"),
-      location: String(formData.get("location") ?? "").trim(),
-      description: String(formData.get("description") ?? "").trim(),
-    };
-
-    if (selectedImages.length < 1 || selectedImages.length > 6) {
-      setSellMessage("Please select between 1 and 6 product photos.");
+    let accessToken: string;
+    try {
+      accessToken = await getSupabaseAccessToken();
+    } catch {
+      setSellMessage("Please sign in to publish a listing.");
+      window.location.assign("/auth");
       return;
     }
-    if (
-      listing.title.length < 3 ||
-      !listing.category_id ||
-      !Number.isFinite(listing.price) ||
-      listing.price <= 0 ||
-      !listing.location ||
-      listing.description.length < 10
-    ) {
-      setSellMessage("Please check all fields and try again.");
+
+    const formData = new FormData(form);
+
+    const title = String(formData.get("title") ?? "").trim();
+
+    const categoryId = String(formData.get("category_id") ?? "");
+
+    const price = Number(formData.get("price"));
+
+    const condition = String(formData.get("condition") ?? "Good");
+
+    const location = String(formData.get("location") ?? "").trim();
+
+    const description = String(formData.get("description") ?? "").trim();
+
+    if (!selectedImage) {
+
+      setSellMessage("Please select a product image before publishing.");
+
       return;
+
+    }
+
+    if (title.length < 3 || !categoryId || !Number.isFinite(price) || price <= 0 ||
+
+        !location || description.length < 10) {
+
+      setSellMessage("Please check all fields and try again.");
+
+      return;
+
     }
 
     setSellSubmitting(true);
-    setSellMessage("Preparing secure checkout...");
+
+    setSellMessage("Preparing secure checkout…");
 
     try {
-      const {
-        data: { session },
-        error: sessionError,
-      } = await supabase.auth.getSession();
 
-      if (sessionError) throw sessionError;
-      const accessToken = session?.access_token;
-
-      if (!accessToken) {
-        setSellMessage("Please sign in before publishing your listing.");
-        router.push("/auth");
-        return;
-      }
-
-      const apiUrl = (
-        process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
-      ).replace(/\/+$/, "");
+      const apiUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
 
       const uploadData = new FormData();
-      uploadData.append("title", listing.title);
-      uploadData.append("category_id", listing.category_id);
-      uploadData.append("price", String(listing.price));
-      uploadData.append("condition", listing.condition);
-      uploadData.append("location", listing.location);
-      uploadData.append("description", listing.description);
-      selectedImages.forEach((image) => uploadData.append("images", image));
+
+      uploadData.append("title", title);
+
+      uploadData.append("category_id", categoryId);
+
+      uploadData.append("price", String(price));
+
+      uploadData.append("condition", condition);
+
+      uploadData.append("location", location);
+
+      uploadData.append("description", description);
+
+      // FastAPI expects the multipart field to be named `images` (list[UploadFile]).
+
+      uploadData.append("images", selectedImage);
 
       const checkoutResponse = await fetch(`${apiUrl}/api/listings/checkout`, {
+
         method: "POST",
-        headers: { Authorization: `Bearer ${accessToken}` },
+
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+
         body: uploadData,
+
       });
+
       const checkout = await checkoutResponse.json().catch(() => null);
 
       if (!checkoutResponse.ok) {
-        if (checkoutResponse.status === 401) {
-          await supabase.auth.signOut();
-          router.push("/auth");
-          throw new Error("Your session expired. Please sign in again.");
+
+        throw new Error(typeof checkout?.detail === "string" ? checkout.detail : "Unable to start listing checkout.");
+
+      }
+
+      if (!checkout?.key_id || !checkout?.order_id || !checkout?.amount) {
+
+        throw new Error("The payment service returned an incomplete checkout response.");
+
+      }
+
+      const loadRazorpay = () => new Promise<boolean>((resolve) => {
+
+        if (window.Razorpay) return resolve(true);
+
+        const existing = document.querySelector<HTMLScriptElement>('script[data-minx-razorpay="true"]');
+
+        if (existing) {
+
+          existing.addEventListener("load", () => resolve(Boolean(window.Razorpay)), { once: true });
+
+          existing.addEventListener("error", () => resolve(false), { once: true });
+
+          return;
+
         }
-        throw new Error(
-          typeof checkout?.detail === "string"
-            ? checkout.detail
-            : "Unable to prepare checkout. Please try again.",
-        );
+
+        const script = document.createElement("script");
+
+        script.src = "https://checkout.razorpay.com/v1/checkout.js";
+
+        script.async = true;
+
+        script.dataset.minxRazorpay = "true";
+
+        script.onload = () => resolve(Boolean(window.Razorpay));
+
+        script.onerror = () => resolve(false);
+
+        document.body.appendChild(script);
+
+      });
+
+      const razorpayReady = await loadRazorpay();
+
+      if (!razorpayReady || !window.Razorpay) {
+
+        throw new Error("Unable to load Razorpay Checkout. Please check your connection and retry.");
+
       }
 
-      if (
-        !checkout?.key_id ||
-        !checkout?.order_id ||
-        !Number.isFinite(Number(checkout?.amount))
-      ) {
-        throw new Error("Checkout details were incomplete. Please try again.");
-      }
+      setSellMessage("Complete the ₹79 listing fee payment in the secure Razorpay window.");
 
-      setSellMessage("Opening Razorpay secure checkout...");
+      const RazorpayConstructor = window.Razorpay;
 
-      const loadRazorpay = async (): Promise<boolean> => {
-        if (window.Razorpay) return true;
-        const existingScript = document.querySelector<HTMLScriptElement>(
-          'script[src="https://checkout.razorpay.com/v1/checkout.js"]',
-        );
-        if (existingScript?.dataset.loaded === "true") return Boolean(window.Razorpay);
+      const options = {
 
-        await new Promise<void>((resolve, reject) => {
-          const script = existingScript ?? document.createElement("script");
-          script.src = "https://checkout.razorpay.com/v1/checkout.js";
-          script.async = true;
-          script.onload = () => {
-            script.dataset.loaded = "true";
-            resolve();
-          };
-          script.onerror = () => reject(new Error("Could not load Razorpay checkout. Check your internet connection."));
-          if (!existingScript) document.body.appendChild(script);
-        });
-        return Boolean(window.Razorpay);
+        key: checkout.key_id,
+
+        amount: checkout.amount,
+
+        currency: checkout.currency || "INR",
+
+        name: "MINX Marketplace",
+
+        description: "Listing review fee",
+
+        order_id: checkout.order_id,
+
+        theme: { color: "#a2f30b" },
+
+        handler: async (payment: RazorpaySuccess) => {
+
+          try {
+
+            const verifyResponse = await fetch(`${apiUrl}/api/payments/verify`, {
+
+              method: "POST",
+
+              headers: {
+
+                Authorization: `Bearer ${accessToken}`,
+
+                "Content-Type": "application/json",
+
+                Accept: "application/json",
+
+              },
+
+              body: JSON.stringify(payment),
+
+            });
+
+            const verified = await verifyResponse.json().catch(() => null);
+
+            if (!verifyResponse.ok) {
+
+              throw new Error(typeof verified?.detail === "string" ? verified.detail : "Payment verification failed.");
+
+            }
+
+            setSellMessage("Payment verified. Your advertisement is submitted for admin review.");
+
+            form.reset();
+
+            clearSelectedImage();
+
+            await loadProducts();
+
+            window.setTimeout(() => {
+
+              setSellFormOpen(false);
+
+              setSellMessage("");
+
+            }, 1800);
+
+          } catch (error) {
+
+            setSellMessage(error instanceof Error ? error.message : "Payment verification failed. Contact MINX support if money was deducted.");
+
+          } finally {
+
+            setSellSubmitting(false);
+
+          }
+
+        },
+
+        modal: {
+
+          ondismiss: () => {
+
+            setSellSubmitting(false);
+
+            setSellMessage("Checkout closed. Your listing has not been submitted; you can try again.");
+
+          },
+
+        },
+
       };
 
-      const scriptLoaded = await loadRazorpay();
-      if (!scriptLoaded || !window.Razorpay) {
-        throw new Error("Razorpay checkout could not be initialized. Please try again.");
-      }
+      const razorpay = new RazorpayConstructor(options);
 
-      await new Promise<void>((resolve, reject) => {
-        let verificationStarted = false;
-        const razorpay = new window.Razorpay!({
-          key: checkout.key_id,
-          amount: Number(checkout.amount),
-          currency: checkout.currency || "INR",
-          name: "MINX Marketplace",
-          description: `Listing publication fee — ₹${checkout.fee_inr ?? 79}`,
-          order_id: checkout.order_id,
+      razorpay.on("payment.failed", (event) => {
 
-config: {
-  display: {
-    blocks: {
-      upi: {
-        name: "Pay using UPI",
-        instruments: [
-          { method: "upi" },
-        ],
-      },
-    },
-    sequence: ["block.upi"],
-    preferences: {
-      show_default_blocks: true,
-    },
-  },
-},
+        setSellSubmitting(false);
 
-prefill: {
-  email: session?.user?.email ?? undefined,
-},
+        setSellMessage(event.error?.description || "Payment failed. Please try again.");
 
-theme: { color: "#b6ff35" },
-          handler: async (paymentResponse) => {
-            if (verificationStarted) return;
-            verificationStarted = true;
-            setSellMessage("Payment received. Verifying securely...");
-            try {
-              const verifyResponse = await fetch(`${apiUrl}/api/payments/verify`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${accessToken}`,
-                },
-                body: JSON.stringify(paymentResponse),
-              });
-              const verification = await verifyResponse.json().catch(() => null);
-              if (!verifyResponse.ok) {
-                throw new Error(
-                  typeof verification?.detail === "string"
-                    ? verification.detail
-                    : "Payment verification failed. Contact support before paying again.",
-                );
-              }
-
-              setSellMessage(
-                "Payment verified! Your listing is submitted for admin review and will appear after approval.",
-              );
-              await loadProducts();
-              form.reset();
-              clearSelectedImages();
-              window.setTimeout(() => {
-                setSellFormOpen(false);
-                setSellMessage("");
-                scrollToListings();
-              }, 2200);
-              resolve();
-            } catch (error) {
-              reject(error instanceof Error ? error : new Error("Payment verification failed."));
-            }
-          },
-          modal: {
-            ondismiss: () => {
-              if (!verificationStarted) {
-                reject(new Error("Checkout was closed before payment was completed. Your listing has not been published."));
-              }
-            },
-          },
-        });
-        razorpay.on("payment.failed", (response) => {
-          reject(new Error(response.error?.description || "Payment failed. Please try again."));
-        });
-        razorpay.open();
       });
+
+      razorpay.open();
+
     } catch (error) {
-      setSellMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not connect to the server. Check that the backend is running.",
-      );
-    } finally {
+
+      setSellMessage(error instanceof Error ? error.message : "Could not connect to the server. Check that the backend is running.");
+
       setSellSubmitting(false);
+
     }
+
+  }
+
+  async function openProductChat(product: MinxListing) {
+
+    let accessToken: string;
+    try {
+      accessToken = await getSupabaseAccessToken();
+    } catch {
+      window.alert("Please sign in to contact the seller.");
+      window.location.assign("/auth");
+      return;
+    }
+
+    setChatOpen(true);
+
+    setChatLoading(true);
+
+    setChatError("");
+
+    setChatMessages([]);
+
+    setChatListingTitle(product.title);
+
+    setChatConversationId("");
+
+    try {
+
+      const apiUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+
+      const response = await fetch(`${apiUrl}/api/conversations`, {
+
+        method: "POST",
+
+        headers: {
+
+          Authorization: `Bearer ${accessToken}`,
+
+          "Content-Type": "application/json",
+
+          Accept: "application/json",
+
+        },
+
+        body: JSON.stringify({ listing_id: product.id }),
+
+      });
+
+      const result = await response.json().catch(() => null);
+
+      if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Unable to open this conversation.");
+
+      const conversationId = String(result?.conversation?.id ?? "");
+
+      if (!conversationId) throw new Error("The server did not return a conversation ID.");
+
+      setChatConversationId(conversationId);
+
+      const messagesResponse = await fetch(`${apiUrl}/api/conversations/${conversationId}/messages?limit=50`, {
+
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+
+        cache: "no-store",
+
+      });
+
+      const messagesResult = await messagesResponse.json().catch(() => null);
+
+      if (!messagesResponse.ok) throw new Error(typeof messagesResult?.detail === "string" ? messagesResult.detail : "Unable to load messages.");
+
+      setChatMessages(Array.isArray(messagesResult?.items) ? messagesResult.items : []);
+
+    } catch (error) {
+
+      setChatError(error instanceof Error ? error.message : "Unable to open chat.");
+
+    } finally {
+
+      setChatLoading(false);
+
+    }
+
+  }
+
+  async function sendChatMessage(event: React.FormEvent<HTMLFormElement>) {
+
+    event.preventDefault();
+
+    const body = chatDraft.trim();
+    if (!body || !chatConversationId || chatSending) return;
+
+    let accessToken: string;
+    try {
+      accessToken = await getSupabaseAccessToken();
+    } catch {
+      setChatError("Your session has expired. Please sign in again.");
+      window.location.assign("/auth");
+      return;
+    }
+
+    setChatSending(true);
+
+    setChatError("");
+
+    try {
+
+      const apiUrl = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+
+      const response = await fetch(`${apiUrl}/api/conversations/${chatConversationId}/messages`, {
+
+        method: "POST",
+
+        headers: {
+
+          Authorization: `Bearer ${accessToken}`,
+
+          "Content-Type": "application/json",
+
+          Accept: "application/json",
+
+        },
+
+        body: JSON.stringify({ body }),
+
+      });
+
+      const result = await response.json().catch(() => null);
+
+      if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "Unable to send message.");
+
+      if (result?.message) setChatMessages((current) => [...current, result.message]);
+
+      setChatDraft("");
+
+    } catch (error) {
+
+      setChatError(error instanceof Error ? error.message : "Unable to send message.");
+
+    } finally {
+
+      setChatSending(false);
+
+    }
+
   }
 
   return (
@@ -740,24 +955,39 @@ theme: { color: "#b6ff35" },
         </a>
 
         <nav className={`main-nav ${menuOpen ? "nav-open" : ""}`}>
-  <a href="#categories" onClick={() => setMenuOpen(false)}>
-    Explore
-  </a>
 
-  <a href="#listings" onClick={() => setMenuOpen(false)}>
-    Marketplace
-  </a>
+          <a href="#categories" onClick={() => setMenuOpen(false)}>
 
-  {authReady && authUserEmail && (
-    <a href="/seller" onClick={() => setMenuOpen(false)}>
-      My Listings
-    </a>
-  )}
+            Explore
 
-  <a href="#how-it-works" onClick={() => setMenuOpen(false)}>
-    How it works
-  </a>
-</nav>
+          </a>
+
+          <a href="#listings" onClick={() => setMenuOpen(false)}>
+
+            Marketplace
+
+          </a>
+
+          <a href="#how-it-works" onClick={() => setMenuOpen(false)}>
+
+            How it works
+
+          </a>
+
+          {authReady && authUserEmail && (
+            <a
+              href="/messages"
+              onClick={() => setMenuOpen(false)}
+              aria-label="Open MINX messages"
+              style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+            >
+              <MessageCircle size={14} />
+              Messages
+            </a>
+          )}
+
+        </nav>
+
         <div className="header-actions">
 
           <button
@@ -789,51 +1019,22 @@ theme: { color: "#b6ff35" },
             <ChevronDown size={14} />
 
           </button>
-
-          {authReady && authUserEmail ? (
-
-            <button
-
-              type="button"
-
-              className="account-button"
-
-              onClick={() => void handleSignOut()}
-
-              disabled={signingOut}
-
-              title={`Signed in as ${authUserEmail}`}
-
-              aria-label={`Log out ${authUserEmail}`}
-
-            >
-
-              <LogOut size={16} />
-
-              <span>{signingOut ? "Logging out..." : "Log out"}</span>
-
-            </button>
-
+          {!authReady ? (
+            <span className="minx-auth-link" aria-label="Checking account session">Loading…</span>
+          ) : authUserEmail ? (
+            <>
+              <a href="/seller" className="minx-auth-link" title={authUserEmail}>
+                <UserRound size={15} /> My Account
+              </a>
+              <button type="button" className="minx-auth-link" onClick={() => void handleSignOut()} disabled={signingOut}>
+                <LogOut size={15} /> {signingOut ? "Signing out…" : "Log out"}
+              </button>
+            </>
           ) : (
-
-            <button
-
-              type="button"
-
-              className="account-button"
-
-              onClick={() => router.push("/auth")}
-
-              disabled={!authReady}
-
-            >
-
-              <UserRound size={16} />
-
-              <span>{authReady ? "Sign in" : "Loading..."}</span>
-
-            </button>
-
+            <>
+              <a href="/auth" className="minx-auth-link">Sign in</a>
+              <a href="/auth" className="minx-auth-link minx-auth-link-primary">Create account</a>
+            </>
           )}
 
           <button
@@ -962,21 +1163,15 @@ theme: { color: "#b6ff35" },
 
             <div className="proof-avatars" aria-hidden="true">
 
-              <span>V</span>
-
-              <span>A</span>
-
-              <span>M</span>
-
-              <span>+</span>
+              <span><MessageCircle size={13} /></span>
 
             </div>
 
             <div>
 
-              <div className="proof-stars">★★★★★</div>
+              <div className="proof-stars">DIRECT CHAT</div>
 
-              <p>Great finds start here</p>
+              <p>Connect with sellers about a listing</p>
 
             </div>
 
@@ -1008,7 +1203,92 @@ theme: { color: "#b6ff35" },
 
           </div>
 
-          <HeroScene />
+          <button
+            type="button"
+            aria-label="Open the MINX hero video in a larger view"
+            aria-haspopup="dialog"
+            onClick={() => setHeroVideoOpen(true)}
+            style={{
+              position: "relative",
+              zIndex: 2,
+              display: "block",
+              width: "min(86vw, 420px)",
+              aspectRatio: "1 / 1",
+              padding: 7,
+              overflow: "hidden",
+              border: "1px solid rgba(192, 255, 116, 0.66)",
+              borderRadius: "50%",
+              background: "linear-gradient(145deg, rgba(214, 255, 142, 0.58), rgba(84, 135, 31, 0.18) 38%, rgba(8, 12, 7, 0.96) 76%)",
+              boxShadow: "0 0 0 1px rgba(162, 243, 11, 0.16), 0 0 28px 5px rgba(162, 243, 11, 0.18), 0 0 82px 18px rgba(91, 185, 42, 0.17), 0 30px 90px rgba(0, 0, 0, 0.72), inset 0 0 30px rgba(185, 255, 57, 0.12)",
+              cursor: "zoom-in",
+              transition: "transform 450ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 450ms ease",
+            }}
+          >
+            <span
+              style={{
+                position: "relative",
+                display: "block",
+                width: "100%",
+                height: "100%",
+                overflow: "hidden",
+                borderRadius: "50%",
+                background: "#030503",
+                boxShadow: "inset 0 0 48px rgba(0, 0, 0, 0.72)",
+              }}
+            >
+              <video
+                ref={heroVideoRef}
+                aria-label="MINX neon orb brand animation"
+                autoPlay
+                muted
+                loop
+                playsInline
+                preload="auto"
+                poster="/minx-hero-orb-poster.jpg"
+                style={{
+                  display: "block",
+                  width: "100%",
+                  height: "100%",
+                  borderRadius: "50%",
+                  objectFit: "cover",
+                  objectPosition: "center",
+                  pointerEvents: "none",
+                }}
+              >
+                <source src="/minx-hero-orb.mp4" type="video/mp4" />
+                Your browser does not support the video element.
+              </video>
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  borderRadius: "50%",
+                  background: "linear-gradient(180deg, rgba(3, 6, 3, 0.02) 48%, rgba(3, 7, 3, 0.74) 100%), radial-gradient(circle at 50% 48%, transparent 48%, rgba(162, 243, 11, 0.09) 100%)",
+                  boxShadow: "inset 0 0 55px rgba(0, 0, 0, 0.5)",
+                  pointerEvents: "none",
+                }}
+              />
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  right: 0,
+                  bottom: "11%",
+                  left: 0,
+                  color: "#d9ff9c",
+                  fontSize: "clamp(8px, 0.85vw, 10px)",
+                  fontWeight: 900,
+                  letterSpacing: "0.24em",
+                  textAlign: "center",
+                  textShadow: "0 2px 14px rgba(0, 0, 0, 0.9)",
+                  pointerEvents: "none",
+                }}
+              >
+                DISCOVER · CONNECT · REHOME
+              </span>
+            </span>
+          </button>
 
           <div className="floating-label label-bottom">
 
@@ -1028,7 +1308,7 @@ theme: { color: "#b6ff35" },
 
           </div>
 
-          <div className="visual-caption">THE ART OF A GOOD FIND — 001</div>
+          <div className="visual-caption">DISCOVER · CONNECT · REHOME — MINX</div>
 
         </div>
 
@@ -1050,13 +1330,13 @@ theme: { color: "#b6ff35" },
 
         <div className="trust-item">
 
-          <ShieldCheck size={20} />
+          <MessageCircle size={20} />
 
           <span>
 
-            <strong>Buy with confidence</strong>
+            <strong>Talk directly with sellers</strong>
 
-            <small>Safer marketplace practices</small>
+            <small>Ask questions and discuss the deal</small>
 
           </span>
 
@@ -1444,19 +1724,11 @@ theme: { color: "#b6ff35" },
 
                       className="product-contact"
 
-                      onClick={() =>
-
-                        window.alert(
-
-                          "Buyer–seller messaging will be enabled in a later step.",
-
-                        )
-
-                      }
+                      onClick={() => void openProductChat(product)}
 
                     >
 
-                      View item <ArrowUpRight size={15} />
+                      Message seller <MessageCircle size={15} />
 
                     </button>
 
@@ -1594,6 +1866,126 @@ theme: { color: "#b6ff35" },
 
       </section>
 
+      {heroVideoOpen && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setHeroVideoOpen(false);
+          }}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 10050,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "24px 16px",
+            overflowY: "auto",
+            background: "radial-gradient(circle at 50% 45%, rgba(75, 135, 33, 0.20), transparent 42%), rgba(2, 4, 2, 0.91)",
+            backdropFilter: "blur(24px)",
+            WebkitBackdropFilter: "blur(24px)",
+          }}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="minx-hero-video-title"
+            onMouseDown={(event) => event.stopPropagation()}
+            style={{
+              position: "relative",
+              display: "flex",
+              width: "min(100%, 820px)",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 18,
+              padding: "34px 12px 18px",
+              textAlign: "center",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setHeroVideoOpen(false)}
+              aria-label="Close expanded MINX video"
+              style={{
+                position: "absolute",
+                top: 0,
+                right: 4,
+                zIndex: 3,
+                display: "grid",
+                width: 44,
+                height: 44,
+                placeItems: "center",
+                border: "1px solid rgba(185, 255, 57, 0.32)",
+                borderRadius: "50%",
+                background: "rgba(12, 18, 9, 0.88)",
+                color: "#d8ff9b",
+                boxShadow: "0 0 24px rgba(162, 243, 11, 0.14)",
+              }}
+            >
+              <X size={20} />
+            </button>
+
+            <p
+              id="minx-hero-video-title"
+              style={{
+                margin: 0,
+                color: "#c9ff82",
+                fontSize: 11,
+                fontWeight: 900,
+                letterSpacing: "0.28em",
+              }}
+            >
+              MINX · GOOD FINDS, NEW STORIES
+            </p>
+
+            <div
+              style={{
+                width: "min(82vw, 680px)",
+                aspectRatio: "1 / 1",
+                overflow: "hidden",
+                border: "2px solid rgba(185, 255, 57, 0.52)",
+                borderRadius: "50%",
+                background: "#030503",
+                boxShadow: "0 0 0 1px rgba(185, 255, 57, 0.16), 0 0 45px 10px rgba(162, 243, 11, 0.24), 0 0 150px 35px rgba(69, 151, 35, 0.20), 0 38px 110px rgba(0, 0, 0, 0.82)",
+              }}
+            >
+              <video
+                autoPlay
+                muted
+                loop
+                playsInline
+                controls
+                preload="auto"
+                poster="/minx-hero-orb-poster.jpg"
+                aria-label="Expanded MINX neon orb video"
+                style={{
+                  display: "block",
+                  width: "100%",
+                  height: "100%",
+                  borderRadius: "50%",
+                  objectFit: "cover",
+                }}
+              >
+                <source src="/minx-hero-orb.mp4" type="video/mp4" />
+                Your browser does not support the video element.
+              </video>
+            </div>
+
+            <p
+              style={{
+                margin: 0,
+                color: "rgba(236, 255, 216, 0.76)",
+                fontSize: 10,
+                fontWeight: 800,
+                letterSpacing: "0.24em",
+              }}
+            >
+              DISCOVER · CONNECT · REHOME
+            </p>
+          </section>
+        </div>
+      )}
+
       {sellFormOpen && (
 
         <div
@@ -1674,47 +2066,68 @@ theme: { color: "#b6ff35" },
 
               <label>
 
-                Product photos (1–6)
+                Product image
 
                 <input
+
                   ref={imageInputRef}
-                  name="images"
+
+                  name="image"
+
                   type="file"
+
                   accept="image/jpeg,image/png,image/webp"
-                  multiple
+
                   onChange={handleImageChange}
-                  required
+
                 />
 
                 <small>
-                  Choose 1–6 JPG, PNG or WebP photos. Maximum 5 MB per photo.
-                  The ₹79 listing fee is charged through Razorpay test checkout.
+
+                  Choose a JPG, PNG or WebP product photo. Maximum file size:
+
+                  5 MB.
+
                 </small>
 
-                {imagePreviews.length > 0 && (
-                  <div className="sell-image-preview-grid">
-                    {imagePreviews.map((preview, index) => (
-                      <div className="sell-image-preview" key={preview}>
-                        <img src={preview} alt={`Selected product preview ${index + 1}`} />
-                        <div className="sell-image-preview-info">
-                          <strong>{selectedImages[index]?.name}</strong>
-                          <small>
-                            {selectedImages[index]
-                              ? `${(selectedImages[index].size / 1024 / 1024).toFixed(2)} MB`
-                              : ""}
-                          </small>
-                        </div>
-                      </div>
-                    ))}
-                    <button
-                      type="button"
-                      className="sell-image-remove-all"
-                      onClick={clearSelectedImages}
-                      disabled={sellSubmitting}
-                    >
-                      Remove all photos
-                    </button>
+                {imagePreview && (
+
+                  <div className="sell-image-preview">
+
+                    <img src={imagePreview} alt="Selected product preview" />
+
+                    <div className="sell-image-preview-info">
+
+                      <strong>{selectedImage?.name}</strong>
+
+                      <small>
+
+                        {selectedImage
+
+                          ? `${(selectedImage.size / 1024 / 1024).toFixed(2)} MB`
+
+                          : ""}
+
+                      </small>
+
+                      <button
+
+                        type="button"
+
+                        onClick={clearSelectedImage}
+
+                        disabled={sellSubmitting}
+
+                      >
+
+                        Remove image
+
+                      </button>
+
+                    </div>
+
                   </div>
+
                 )}
 
               </label>
@@ -1845,11 +2258,7 @@ theme: { color: "#b6ff35" },
 
               >
 
-                {sellSubmitting
-
-                  ? "Uploading and publishing..."
-
-                  : "Publish listing"}
+                {sellSubmitting ? "Saving listing..." : "Publish listing"}
 
                 <ArrowUpRight size={17} />
 
@@ -1867,13 +2276,77 @@ theme: { color: "#b6ff35" },
 
               <p className="sell-form-footnote">
 
-                Your product photo will be uploaded to MINX storage and saved
+                A ₹79 listing fee is collected through Razorpay. After successful
 
-                with your listing.
+                payment, your advertisement is submitted for admin review.
 
               </p>
 
             </form>
+
+          </section>
+
+        </div>
+
+      )}
+
+      {chatOpen && (
+
+        <div className="minx-chat-backdrop" role="presentation" onMouseDown={(event) => {
+
+          if (event.target === event.currentTarget) setChatOpen(false);
+
+        }}>
+
+          <section className="minx-chat-dialog" role="dialog" aria-modal="true" aria-labelledby="minx-chat-title">
+
+            <header className="minx-chat-header">
+
+              <div>
+
+                <p>MINX MESSAGES</p>
+
+                <h2 id="minx-chat-title">{chatListingTitle}</h2>
+
+              </div>
+
+              <button type="button" onClick={() => setChatOpen(false)} aria-label="Close chat"><X size={19} /></button>
+
+            </header>
+
+            <div className="minx-chat-messages" aria-live="polite">
+
+              {chatLoading ? <p className="minx-chat-state">Loading conversation…</p> :
+
+                chatError && !chatConversationId ? <p className="minx-chat-error">{chatError}</p> :
+
+                chatMessages.length === 0 ? <p className="minx-chat-state">Start the conversation. Ask about the item, condition or pickup.</p> :
+
+                chatMessages.map((message) => (
+
+                  <div key={message.id} className={`minx-chat-bubble ${message.is_mine ? "mine" : "theirs"}`}>
+
+                    <p>{message.body}</p>
+
+                    <time>{message.created_at ? new Date(message.created_at).toLocaleString("en-IN", { dateStyle: "short", timeStyle: "short" }) : "Just now"}</time>
+
+                  </div>
+
+                ))}
+
+            </div>
+
+            {chatError && chatConversationId && <p className="minx-chat-error">{chatError}</p>}
+
+            <form className="minx-chat-compose" onSubmit={sendChatMessage}>
+
+              <input value={chatDraft} onChange={(event) => setChatDraft(event.target.value)} placeholder="Write a message…" maxLength={2000} disabled={!chatConversationId || chatLoading || chatSending} />
+
+              <button type="submit" aria-label="Send message" disabled={!chatDraft.trim() || !chatConversationId || chatSending}><Send size={17} /></button>
+
+            </form>
+
+            <p className="minx-chat-footnote">Keep payments and conversations safe. Never share OTPs or passwords.</p>
 
           </section>
 

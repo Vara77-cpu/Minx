@@ -19,6 +19,8 @@ import {
   Trash2,
   X,
   Save,
+  MessageCircle,
+  Send,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 
@@ -49,6 +51,38 @@ type SellerListing = {
 
 type ListingsResponse = {
   items: SellerListing[];
+  count: number;
+};
+
+type SellerConversation = {
+  id: string;
+  listing_id: string;
+  listing_title: string;
+  listing_price?: number | null;
+  my_role: "buyer" | "seller";
+  other_party_name?: string | null;
+  last_message?: string | null;
+  last_message_at?: string | null;
+  last_message_is_mine?: boolean;
+  unread_count?: number;
+};
+
+type ConversationsResponse = {
+  items: SellerConversation[];
+  count: number;
+};
+
+type ChatMessage = {
+  id: string;
+  conversation_id: string;
+  sender_id: string;
+  body: string;
+  created_at?: string | null;
+  is_mine: boolean;
+};
+
+type MessagesResponse = {
+  items: ChatMessage[];
   count: number;
 };
 
@@ -124,6 +158,15 @@ export default function SellerDashboardPage() {
   const [selectedListingIds, setSelectedListingIds] = useState<string[]>([]);
   const [bulkRemoving, setBulkRemoving] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  const [conversations, setConversations] = useState<SellerConversation[]>([]);
+  const [conversationsLoading, setConversationsLoading] = useState(false);
+  const [selectedConversation, setSelectedConversation] =
+    useState<SellerConversation | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messageDraft, setMessageDraft] = useState("");
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [inboxError, setInboxError] = useState("");
   const [savingId, setSavingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [editingListing, setEditingListing] =
@@ -191,8 +234,46 @@ export default function SellerDashboardPage() {
     }
   }, [router]);
 
+  const loadConversations = useCallback(async () => {
+    setConversationsLoading(true);
+    setInboxError("");
+
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession();
+
+      if (sessionError) throw new Error(sessionError.message);
+      if (!session?.access_token) throw new Error("Please sign in again.");
+
+      const response = await fetch(`${API_BASE_URL}/api/conversations`, {
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        cache: "no-store",
+      });
+
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(body.detail || `Unable to load messages (${response.status}).`);
+      }
+
+      const result = body as ConversationsResponse;
+      setConversations(Array.isArray(result.items) ? result.items : []);
+    } catch (err) {
+      setInboxError(
+        err instanceof Error ? err.message : "Unable to load your inbox.",
+      );
+    } finally {
+      setConversationsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadListings();
+    void loadConversations();
 
     const {
       data: { subscription },
@@ -204,7 +285,124 @@ export default function SellerDashboardPage() {
     });
 
     return () => subscription.unsubscribe();
-  }, [loadListings, router]);
+  }, [loadConversations, loadListings, router]);
+
+  const loadConversationMessages = useCallback(
+    async (conversation: SellerConversation, showLoading = true) => {
+      setSelectedConversation(conversation);
+      if (showLoading) setMessagesLoading(true);
+      setInboxError("");
+
+      try {
+        const {
+          data: { session },
+          error: sessionError,
+        } = await supabase.auth.getSession();
+
+        if (sessionError) throw new Error(sessionError.message);
+        if (!session?.access_token) throw new Error("Please sign in again.");
+
+        const response = await fetch(
+          `${API_BASE_URL}/api/conversations/${encodeURIComponent(conversation.id)}/messages?limit=100`,
+          {
+            headers: {
+              Accept: "application/json",
+              Authorization: `Bearer ${session.access_token}`,
+            },
+            cache: "no-store",
+          },
+        );
+
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(body.detail || `Unable to load messages (${response.status}).`);
+        }
+
+        const result = body as MessagesResponse;
+        setChatMessages(Array.isArray(result.items) ? result.items : []);
+        // The API marks this conversation read when its messages are opened.
+        setConversations((current) =>
+          current.map((item) =>
+            item.id === conversation.id ? { ...item, unread_count: 0 } : item,
+          ),
+        );
+      } catch (err) {
+        setInboxError(
+          err instanceof Error ? err.message : "Unable to load this conversation.",
+        );
+      } finally {
+        if (showLoading) setMessagesLoading(false);
+      }
+    },
+    [],
+  );
+
+  // Keep incoming conversations and replies visible without manual refresh.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      void loadConversations();
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [loadConversations]);
+
+  useEffect(() => {
+    if (!selectedConversation) return;
+    const timer = window.setInterval(() => {
+      void loadConversationMessages(selectedConversation, false);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadConversationMessages, selectedConversation]);
+
+  async function sendSellerMessage(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedConversation || !messageDraft.trim() || sendingMessage) return;
+
+    setSendingMessage(true);
+    setInboxError("");
+
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession();
+
+      if (sessionError) throw new Error(sessionError.message);
+      if (!session?.access_token) throw new Error("Please sign in again.");
+
+      const response = await fetch(
+        `${API_BASE_URL}/api/conversations/${encodeURIComponent(selectedConversation.id)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          body: JSON.stringify({ body: messageDraft.trim() }),
+        },
+      );
+
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(body.detail || `Unable to send message (${response.status}).`);
+      }
+
+      setMessageDraft("");
+      await loadConversationMessages(selectedConversation);
+      await loadConversations();
+    } catch (err) {
+      setInboxError(
+        err instanceof Error ? err.message : "Unable to send your message.",
+      );
+    } finally {
+      setSendingMessage(false);
+    }
+  }
+
+  const unreadMessageCount = conversations.reduce(
+    (total, conversation) => total + Math.max(0, conversation.unread_count ?? 0),
+    0,
+  );
 
   const activeCount = listings.filter(
     (item) => normalizedStatus(item) === "active",
@@ -636,6 +834,219 @@ export default function SellerDashboardPage() {
               </div>
             );
           })}
+        </section>
+
+        <section id="inbox" className="mt-10 rounded-3xl border border-lime-300/15 bg-[#101510]/90 p-5 sm:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 text-lime-200">
+                <MessageCircle size={19} />
+                <span className="text-xs font-bold uppercase tracking-[0.18em]">
+                  MINX messages
+                </span>
+                {unreadMessageCount > 0 && (
+                  <span className="rounded-full border border-lime-300/25 bg-lime-300/15 px-2.5 py-1 text-[10px] font-bold text-lime-200">
+                    {unreadMessageCount} new
+                  </span>
+                )}
+              </div>
+              <h2 className="mt-2 text-2xl font-bold">Your conversations</h2>
+              <p className="mt-1 text-sm text-white/45">
+                Read messages from buyers and sellers, and reply directly from MINX.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                void loadConversations();
+                if (selectedConversation) {
+                  void loadConversationMessages(selectedConversation);
+                }
+              }}
+              disabled={conversationsLoading || messagesLoading}
+              className="inline-flex items-center gap-2 rounded-xl border border-white/10 px-3 py-2.5 text-sm text-white/70 transition hover:border-lime-300/30 hover:text-lime-200 disabled:opacity-50"
+            >
+              <RefreshCw
+                size={15}
+                className={conversationsLoading ? "animate-spin" : ""}
+              />
+              Refresh inbox
+            </button>
+          </div>
+
+          {inboxError && (
+            <div className="mt-4 rounded-xl border border-red-300/20 bg-red-300/[0.06] p-3 text-sm text-red-200">
+              {inboxError}
+            </div>
+          )}
+
+          <div className="mt-5 grid gap-4 lg:grid-cols-[minmax(260px,0.8fr)_minmax(0,1.5fr)]">
+            <div className="space-y-2">
+              {conversationsLoading && conversations.length === 0 ? (
+                <div className="flex min-h-32 items-center justify-center gap-2 text-sm text-white/45">
+                  <LoaderCircle size={18} className="animate-spin" />
+                  Loading conversations…
+                </div>
+              ) : conversations.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center">
+                  <MessageCircle size={27} className="mx-auto text-white/25" />
+                  <p className="mt-3 text-sm font-semibold text-white/70">
+                    No buyer messages yet
+                  </p>
+                  <p className="mt-1 text-xs leading-5 text-white/40">
+                    New conversations about your active listings will appear here.
+                  </p>
+                </div>
+              ) : (
+                conversations.map((conversation) => {
+                  const selected = selectedConversation?.id === conversation.id;
+                  return (
+                    <button
+                      key={conversation.id}
+                      type="button"
+                      onClick={() => void loadConversationMessages(conversation)}
+                      className={`w-full rounded-2xl border p-4 text-left transition ${
+                        selected
+                          ? "border-lime-300/35 bg-lime-300/[0.08]"
+                          : "border-white/[0.08] bg-white/[0.02] hover:border-white/20"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold text-white">
+                            {conversation.other_party_name || "MINX member"}
+                          </p>
+                          <p className="mt-1 truncate text-xs text-lime-200/80">
+                            {conversation.listing_title || "Marketplace listing"}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {(conversation.unread_count ?? 0) > 0 && (
+                            <span
+                              className="flex h-5 min-w-5 items-center justify-center rounded-full bg-lime-300 px-1.5 text-[10px] font-black text-black"
+                              aria-label={`${conversation.unread_count} unread messages`}
+                            >
+                              {conversation.unread_count}
+                            </span>
+                          )}
+                          <span className="rounded-full border border-white/10 px-2 py-1 text-[10px] text-white/45">
+                            {conversation.my_role === "seller" ? "Buyer" : "Seller"}
+                          </span>
+                        </div>
+                      </div>
+                      <p className={`mt-3 truncate text-xs ${(conversation.unread_count ?? 0) > 0 ? "font-semibold text-white/80" : "text-white/45"}`}>
+                        {conversation.last_message
+                          ? `${conversation.last_message_is_mine ? "You" : conversation.other_party_name || "MINX member"}: ${conversation.last_message}`
+                          : "No messages yet"}
+                      </p>
+                      {conversation.last_message_at && (
+                        <p className="mt-2 text-[10px] text-white/30">
+                          {new Date(conversation.last_message_at).toLocaleString("en-IN", {
+                            dateStyle: "medium",
+                            timeStyle: "short",
+                          })}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="flex min-h-[340px] flex-col rounded-2xl border border-white/[0.08] bg-black/20">
+              {selectedConversation ? (
+                <>
+                  <div className="border-b border-white/[0.08] px-4 py-3">
+                    <p className="font-semibold text-white">
+                      {selectedConversation.other_party_name || "MINX member"}
+                    </p>
+                    <p className="mt-1 text-xs text-white/40">
+                      Regarding: {selectedConversation.listing_title}
+                    </p>
+                  </div>
+
+                  <div className="flex-1 space-y-3 overflow-y-auto p-4">
+                    {messagesLoading ? (
+                      <div className="flex h-40 items-center justify-center gap-2 text-sm text-white/40">
+                        <LoaderCircle size={18} className="animate-spin" />
+                        Loading messages…
+                      </div>
+                    ) : chatMessages.length === 0 ? (
+                      <p className="py-12 text-center text-sm text-white/40">
+                        No messages in this conversation yet.
+                      </p>
+                    ) : (
+                      chatMessages.map((message) => (
+                        <div
+                          key={message.id}
+                          className={`flex ${message.is_mine ? "justify-end" : "justify-start"}`}
+                        >
+                          <div
+                            className={`max-w-[85%] rounded-2xl px-4 py-3 ${
+                              message.is_mine
+                                ? "bg-lime-300 text-black"
+                                : "border border-white/10 bg-white/[0.06] text-white"
+                            }`}
+                          >
+                            <p className="whitespace-pre-wrap break-words text-sm">
+                              {message.body}
+                            </p>
+                            <p
+                              className={`mt-1 text-[10px] ${
+                                message.is_mine ? "text-black/50" : "text-white/35"
+                              }`}
+                            >
+                              {message.created_at
+                                ? new Date(message.created_at).toLocaleString("en-IN", {
+                                    dateStyle: "short",
+                                    timeStyle: "short",
+                                  })
+                                : ""}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={sendSellerMessage}
+                    className="flex items-center gap-2 border-t border-white/[0.08] p-3"
+                  >
+                    <input
+                      value={messageDraft}
+                      onChange={(event) => setMessageDraft(event.target.value)}
+                      placeholder="Reply to buyer…"
+                      maxLength={2000}
+                      className="min-w-0 flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm text-white outline-none placeholder:text-white/30 focus:border-lime-300/35"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!messageDraft.trim() || sendingMessage}
+                      aria-label="Send reply"
+                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-lime-300 text-black transition hover:bg-lime-200 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {sendingMessage ? (
+                        <LoaderCircle size={17} className="animate-spin" />
+                      ) : (
+                        <Send size={17} />
+                      )}
+                    </button>
+                  </form>
+                </>
+              ) : (
+                <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                  <MessageCircle size={32} className="text-lime-200/50" />
+                  <p className="mt-3 font-semibold text-white/75">
+                    Select a conversation
+                  </p>
+                  <p className="mt-1 max-w-xs text-xs leading-5 text-white/40">
+                    Choose a buyer on the left to read their messages and reply.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
         </section>
 
         <section className="mt-10">

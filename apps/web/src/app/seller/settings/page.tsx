@@ -16,6 +16,10 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 
+const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
+
 type ProfileForm = {
   fullName: string;
   phone: string;
@@ -24,7 +28,7 @@ type ProfileForm = {
 const inputClassName =
   "mt-2 w-full rounded-2xl border border-white/10 bg-black/30 px-4 py-3 text-sm text-white outline-none transition placeholder:text-white/30 focus:border-lime-300/50 focus:ring-2 focus:ring-lime-300/10";
 
-export default function SellerSettingsPage() {
+export default function AccountSettingsPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [form, setForm] = useState<ProfileForm>({ fullName: "", phone: "" });
@@ -38,23 +42,61 @@ export default function SellerSettingsPage() {
     let active = true;
 
     async function loadProfile() {
-      const { data, error: authError } = await supabase.auth.getUser();
-      if (!active) return;
+      try {
+        const {
+          data: { session },
+          error: sessionError,
+        } = await supabase.auth.getSession();
 
-      if (authError || !data.user) {
-        router.replace("/auth");
-        return;
+        if (sessionError) throw new Error(sessionError.message);
+        if (!session?.access_token) {
+          router.replace("/auth");
+          return;
+        }
+
+        const response = await fetch(`${API_BASE_URL}/api/my/profile`, {
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${session.access_token}`,
+          },
+          cache: "no-store",
+        });
+        const result = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+          throw new Error(
+            typeof result?.detail === "string"
+              ? result.detail
+              : `Unable to load your profile (${response.status}).`,
+          );
+        }
+
+        if (!active) return;
+        const metadata = session.user.user_metadata ?? {};
+        const profile = result?.profile ?? {};
+        setEmail(session.user.email ?? "");
+        setForm({
+          fullName: String(
+            profile.full_name ??
+              metadata.full_name ??
+              metadata.fullName ??
+              metadata.name ??
+              "",
+          ),
+          phone: String(
+            profile.phone ?? metadata.phone ?? metadata.phone_number ?? "",
+          ),
+        });
+        setLoading(false);
+      } catch (loadError) {
+        if (!active) return;
+        setError(
+          loadError instanceof Error
+            ? loadError.message
+            : "Unable to load your profile. Please refresh the page.",
+        );
+        setLoading(false);
       }
-
-      const metadata = data.user.user_metadata ?? {};
-      setEmail(data.user.email ?? "");
-      setForm({
-        fullName: String(
-          metadata.full_name ?? metadata.fullName ?? metadata.name ?? "",
-        ),
-        phone: String(metadata.phone ?? metadata.phone_number ?? ""),
-      });
-      setLoading(false);
     }
 
     void loadProfile();
@@ -91,8 +133,8 @@ export default function SellerSettingsPage() {
     const fullName = form.fullName.trim();
     const phone = form.phone.trim();
 
-    if (!fullName) {
-      setError("Please enter your full name.");
+    if (fullName.length < 2 || fullName.length > 120) {
+      setError("Enter a name between 2 and 120 characters.");
       setSaving(false);
       return;
     }
@@ -103,21 +145,67 @@ export default function SellerSettingsPage() {
       return;
     }
 
-    const { error: updateError } = await supabase.auth.updateUser({
-      data: {
-        full_name: fullName,
-        phone,
-      },
-    });
+    try {
+      const {
+        data: { session },
+        error: sessionError,
+      } = await supabase.auth.getSession();
 
-    if (updateError) {
-      setError(updateError.message || "Could not save your profile. Please try again.");
-    } else {
+      if (sessionError) throw new Error(sessionError.message);
+      if (!session?.access_token) {
+        router.replace("/auth");
+        throw new Error("Your session has expired. Please sign in again.");
+      }
+
+      // Update the public MINX profile used for marketplace and chat display names.
+      const profileResponse = await fetch(`${API_BASE_URL}/api/my/profile`, {
+        method: "PATCH",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ full_name: fullName }),
+      });
+      const profileResult = await profileResponse.json().catch(() => ({}));
+
+      if (!profileResponse.ok) {
+        throw new Error(
+          typeof profileResult?.detail === "string"
+            ? profileResult.detail
+            : `Unable to save your MINX profile (${profileResponse.status}).`,
+        );
+      }
+
+      // Keep the Supabase auth metadata in sync; phone is stored there for now.
+      const { error: updateError } = await supabase.auth.updateUser({
+        data: {
+          full_name: fullName,
+          name: fullName,
+          phone,
+        },
+      });
+
+      if (updateError) {
+        throw new Error(
+          `Your MINX display name was saved, but account details could not be fully synchronized: ${updateError.message}`,
+        );
+      }
+
       setForm({ fullName, phone });
-      setSuccess("Your profile settings have been saved.");
+      setSuccess(
+        "Profile saved. Your name will now appear consistently in MINX conversations.",
+      );
+      router.refresh();
+    } catch (saveError) {
+      setError(
+        saveError instanceof Error
+          ? saveError.message
+          : "Could not save your profile. Please try again.",
+      );
+    } finally {
+      setSaving(false);
     }
-
-    setSaving(false);
   }
 
   if (loading) {
@@ -140,22 +228,22 @@ export default function SellerSettingsPage() {
 
       <div className="relative mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
         <Link
-          href="/seller"
+          href="/"
           className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.03] px-4 py-2 text-sm text-white/70 transition hover:border-lime-300/30 hover:text-white"
         >
           <ArrowLeft className="h-4 w-4" />
-          Back to seller dashboard
+          Back to marketplace
         </Link>
 
         <header className="mt-9 max-w-2xl">
           <p className="text-xs font-semibold uppercase tracking-[0.28em] text-lime-300">
-            MINX seller centre
+            MINX account centre
           </p>
           <h1 className="mt-3 text-3xl font-semibold tracking-tight sm:text-4xl">
             Account settings<span className="text-lime-300">.</span>
           </h1>
           <p className="mt-3 text-sm leading-6 text-white/55 sm:text-base">
-            Manage the contact details associated with your seller account.
+            Manage the profile details shown to buyers and sellers across MINX.
           </p>
         </header>
 
@@ -170,7 +258,7 @@ export default function SellerSettingsPage() {
               </div>
               <div>
                 <h2 className="font-semibold">Personal information</h2>
-                <p className="mt-1 text-xs text-white/45">Update your seller profile details.</p>
+                <p className="mt-1 text-xs text-white/45">Update the name displayed in your MINX marketplace conversations.</p>
               </div>
             </div>
 
@@ -234,7 +322,7 @@ export default function SellerSettingsPage() {
             )}
 
             <div className="mt-7 flex flex-col-reverse gap-3 border-t border-white/[0.08] pt-6 sm:flex-row sm:items-center sm:justify-between">
-              <p className="text-xs text-white/35">Changes are saved to your signed-in account profile.</p>
+              <p className="text-xs text-white/35">Your display name is saved to your MINX profile and sign-in metadata.</p>
               <button
                 className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-lime-300 px-5 py-3 text-sm font-semibold text-black transition hover:bg-lime-200 disabled:cursor-not-allowed disabled:opacity-60"
                 type="submit"
@@ -272,15 +360,15 @@ export default function SellerSettingsPage() {
 
             <section className="rounded-[28px] border border-white/10 bg-white/[0.035] p-5 backdrop-blur-xl">
               <p className="text-xs font-semibold uppercase tracking-[0.2em] text-white/35">Quick link</p>
-              <h2 className="mt-3 font-semibold">Your listings</h2>
+              <h2 className="mt-3 font-semibold">Your MINX messages</h2>
               <p className="mt-2 text-sm leading-6 text-white/50">
-                Return to your seller dashboard to manage listings and review their statuses.
+                Open your inbox to continue conversations with buyers and sellers.
               </p>
               <Link
-                href="/seller"
+                href="/messages"
                 className="mt-4 inline-flex items-center justify-center rounded-full border border-white/10 px-4 py-2 text-sm text-white/80 transition hover:border-lime-300/30 hover:text-lime-200"
               >
-                Open dashboard
+                Open messages
               </Link>
             </section>
           </aside>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -32,6 +32,43 @@ export default function AuthPage() {
   const [message, setMessage] = useState("");
   const [success, setSuccess] = useState(false);
 
+  // Redirect both newly signed-in users and users who already have a session.
+  useEffect(() => {
+    let mounted = true;
+
+    async function checkExistingSession() {
+      const { data, error } = await supabase.auth.getSession();
+
+      if (!mounted) return;
+
+      if (error) {
+        console.error("Unable to check MINX auth session:", error.message);
+        return;
+      }
+
+      if (data.session) {
+        router.replace("/");
+        router.refresh();
+      }
+    }
+
+    void checkExistingSession();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if ((event === "SIGNED_IN" || event === "INITIAL_SESSION") && session) {
+        router.replace("/");
+        router.refresh();
+      }
+    });
+
+    return () => {
+      mounted = false;
+      subscription.unsubscribe();
+    };
+  }, [router]);
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -62,32 +99,34 @@ export default function AuthPage() {
           setSuccess(true);
           setMessage("Your MINX account is ready. Welcome aboard!");
 
-          window.setTimeout(() => {
-            router.push("/");
-            router.refresh();
-          }, 1000);
+          router.replace("/");
+          router.refresh();
         } else {
           setSuccess(true);
           setMessage(
-            "Account created. Check your email to confirm your address, then log in.",
+            "Account created. Check your inbox (and spam folder) for the Supabase confirmation email. Confirm your email, return to MINX, then sign in.",
           );
           setMode("login");
         }
       } else {
-        const { error } = await supabase.auth.signInWithPassword({
+        const { data, error } = await supabase.auth.signInWithPassword({
           email: normalizedEmail,
           password,
         });
 
         if (error) throw error;
 
-        setSuccess(true);
-        setMessage("Login successful. Welcome back to MINX!");
+        if (!data.session) {
+          throw new Error(
+            "Login did not create a session. Check your email confirmation and try again.",
+          );
+        }
 
-        window.setTimeout(() => {
-          router.push("/");
-          router.refresh();
-        }, 700);
+        setSuccess(true);
+        setMessage("Login successful. Redirecting to MINX...");
+
+        router.replace("/");
+        router.refresh();
       }
     } catch (error) {
       setSuccess(false);

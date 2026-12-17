@@ -131,6 +131,16 @@ app.add_middleware(
 )
 
 
+class ProfileUpdate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    full_name: str = Field(min_length=2, max_length=120)
+
+
+class SavedItemCreate(BaseModel):
+    listing_id: int = Field(gt=0)
+
+
 class ListingCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -1298,6 +1308,266 @@ def reject_listing(
         ) from exc
 
 
+@app.get("/api/my/profile")
+def get_my_profile(user: dict = Depends(get_current_user)):
+    """Return the signed-in user's MINX profile and basic account details."""
+    try:
+        with get_connection() as connection:
+            profile_id = ensure_seller_profile(connection, user)
+            profile = connection.execute(
+                """
+                SELECT id, full_name
+                FROM profiles
+                WHERE id = %s
+                """,
+                (profile_id,),
+            ).fetchone()
+
+        if not profile:
+            raise HTTPException(
+                status_code=404,
+                detail="MINX profile not found for this account.",
+            )
+
+        metadata = user.get("user_metadata") or {}
+        return {
+            "profile": {
+                "id": str(profile["id"]),
+                "full_name": profile["full_name"],
+                "phone": str(
+                    metadata.get("phone")
+                    or metadata.get("phone_number")
+                    or ""
+                ),
+                "email": user.get("email") or "",
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"MINX profile query failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to load your MINX profile.",
+        ) from exc
+
+
+@app.patch("/api/my/profile")
+def update_my_profile(
+    payload: ProfileUpdate,
+    user: dict = Depends(get_current_user),
+):
+    """Update the authenticated user's public MINX display name."""
+    full_name = payload.full_name.strip()
+    if len(full_name) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail="Full name must contain at least 2 characters.",
+        )
+
+    try:
+        with get_connection() as connection:
+            with connection.transaction():
+                profile_id = ensure_seller_profile(connection, user)
+                profile = connection.execute(
+                    """
+                    UPDATE profiles
+                    SET full_name = %s
+                    WHERE id = %s
+                    RETURNING id, full_name
+                    """,
+                    (full_name[:120], profile_id),
+                ).fetchone()
+
+        if not profile:
+            raise HTTPException(
+                status_code=404,
+                detail="MINX profile not found for this account.",
+            )
+
+        return {
+            "message": "Your MINX profile has been updated.",
+            "profile": {
+                "id": str(profile["id"]),
+                "full_name": profile["full_name"],
+            },
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"MINX profile update failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to update your MINX profile.",
+        ) from exc
+
+
+@app.get("/api/my/saved-items")
+def get_my_saved_items(user: dict = Depends(get_current_user)):
+    """List active marketplace listings saved by the authenticated account."""
+    try:
+        user_id = str(uuid.UUID(str(user.get("id"))))
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    l.id,
+                    l.title,
+                    l.description,
+                    l.category_id,
+                    c.name AS category,
+                    l.price,
+                    l.condition,
+                    l.location,
+                    l.created_at,
+                    s.created_at AS saved_at,
+                    (
+                        SELECT li.image_url
+                        FROM listing_images li
+                        WHERE li.listing_id = l.id
+                        ORDER BY li.display_order ASC, li.created_at ASC
+                        LIMIT 1
+                    ) AS image
+                FROM minx_saved_listings s
+                JOIN listings l ON l.id = s.listing_id
+                JOIN categories c ON c.id = l.category_id
+                WHERE s.user_id = %s
+                  AND l.status = 'active'
+                ORDER BY s.created_at DESC
+                LIMIT 500
+                """,
+                (user_id,),
+            ).fetchall()
+
+        items = []
+        for row in rows:
+            item = listing_response(
+                row,
+                row["category"],
+                row.get("image") or "",
+            )
+            item["saved_at"] = (
+                row["saved_at"].isoformat() if row.get("saved_at") else None
+            )
+            items.append(item)
+
+        return {"items": items, "count": len(items)}
+
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="The authenticated account ID is invalid.",
+        ) from exc
+    except Exception as exc:
+        print(f"MINX saved items query failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to load your saved items.",
+        ) from exc
+
+
+@app.post("/api/my/saved-items", status_code=201)
+def save_my_item(
+    payload: SavedItemCreate,
+    user: dict = Depends(get_current_user),
+):
+    """Save an active listing for the authenticated account."""
+    try:
+        user_id = str(uuid.UUID(str(user.get("id"))))
+        with get_connection() as connection:
+            with connection.transaction():
+                listing = connection.execute(
+                    """
+                    SELECT id
+                    FROM listings
+                    WHERE id = %s
+                      AND status = 'active'
+                    """,
+                    (payload.listing_id,),
+                ).fetchone()
+
+                if not listing:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="This active listing could not be found.",
+                    )
+
+                connection.execute(
+                    """
+                    INSERT INTO minx_saved_listings (user_id, listing_id)
+                    VALUES (%s, %s)
+                    ON CONFLICT (user_id, listing_id) DO NOTHING
+                    """,
+                    (user_id, payload.listing_id),
+                )
+
+        return {
+            "message": "Item saved to your MINX account.",
+            "listing_id": payload.listing_id,
+            "saved": True,
+        }
+
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="The authenticated account ID is invalid.",
+        ) from exc
+    except Exception as exc:
+        print(f"MINX saved item insert failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to save this item.",
+        ) from exc
+
+
+@app.delete("/api/my/saved-items/{listing_id}")
+def remove_my_saved_item(
+    listing_id: int,
+    user: dict = Depends(get_current_user),
+):
+    """Remove one saved listing without affecting another account's wishlist."""
+    if listing_id <= 0:
+        raise HTTPException(status_code=422, detail="Invalid listing ID.")
+
+    try:
+        user_id = str(uuid.UUID(str(user.get("id"))))
+        with get_connection() as connection:
+            connection.execute(
+                """
+                DELETE FROM minx_saved_listings
+                WHERE user_id = %s
+                  AND listing_id = %s
+                """,
+                (user_id, listing_id),
+            )
+
+        return {
+            "message": "Item removed from your saved items.",
+            "listing_id": listing_id,
+            "saved": False,
+        }
+
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="The authenticated account ID is invalid.",
+        ) from exc
+    except Exception as exc:
+        print(f"MINX saved item delete failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to remove this saved item.",
+        ) from exc
+
+
 @app.get("/api/my/listings")
 def get_my_listings(
     user: dict = Depends(get_current_user),
@@ -1722,16 +1992,33 @@ def list_my_conversations(
                         SELECT m.body
                         FROM messages m
                         WHERE m.conversation_id = c.id
-                        ORDER BY m.created_at DESC
+                        ORDER BY m.created_at DESC, m.id DESC
                         LIMIT 1
                     ) AS last_message,
                     (
                         SELECT m.created_at
                         FROM messages m
                         WHERE m.conversation_id = c.id
-                        ORDER BY m.created_at DESC
+                        ORDER BY m.created_at DESC, m.id DESC
                         LIMIT 1
-                    ) AS last_message_at
+                    ) AS last_message_at,
+                    (
+                        SELECT m.sender_id
+                        FROM messages m
+                        WHERE m.conversation_id = c.id
+                        ORDER BY m.created_at DESC, m.id DESC
+                        LIMIT 1
+                    ) AS last_message_sender_id,
+                    (
+                        SELECT COUNT(*)::int
+                        FROM messages m
+                        WHERE m.conversation_id = c.id
+                          AND m.sender_id <> %s
+                          AND m.created_at > CASE
+                              WHEN c.buyer_id = %s THEN c.buyer_last_read_at
+                              ELSE c.seller_last_read_at
+                          END
+                    ) AS unread_count
                 FROM conversations c
                 JOIN listings l ON l.id = c.listing_id
                 LEFT JOIN profiles p
@@ -1743,13 +2030,24 @@ def list_my_conversations(
                 ORDER BY c.updated_at DESC
                 LIMIT 100
                 """,
-                (profile_id, profile_id, profile_id, profile_id),
+                (
+                    profile_id,
+                    profile_id,
+                    profile_id,
+                    profile_id,
+                    profile_id,
+                    profile_id,
+                ),
             ).fetchall()
 
         return {
             "items": [
                 {
-                    **row,
+                    **{
+                        key: value
+                        for key, value in row.items()
+                        if key != "last_message_sender_id"
+                    },
                     "id": str(row["id"]),
                     "listing_id": str(row["listing_id"]),
                     "buyer_id": str(row["buyer_id"]),
@@ -1758,6 +2056,12 @@ def list_my_conversations(
                         float(row["listing_price"])
                         if row["listing_price"] is not None
                         else None
+                    ),
+                    "unread_count": int(row["unread_count"] or 0),
+                    "last_message_is_mine": (
+                        str(row["last_message_sender_id"]) == profile_id
+                        if row["last_message_sender_id"] is not None
+                        else False
                     ),
                     "created_at": (
                         row["created_at"].isoformat()
@@ -1806,6 +2110,19 @@ def get_conversation_messages(
                 connection,
                 conversation_id,
                 profile_id,
+            )
+
+            # Opening a conversation marks incoming messages as read for
+            # the authenticated participant. The column name is selected only
+            # from this server-side role check, never from request input.
+            read_column = (
+                "buyer_last_read_at"
+                if str(conversation["buyer_id"]) == profile_id
+                else "seller_last_read_at"
+            )
+            connection.execute(
+                f"UPDATE conversations SET {read_column} = NOW() WHERE id = %s",
+                (str(conversation["id"]),),
             )
 
             query = """
