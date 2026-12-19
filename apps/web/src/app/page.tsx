@@ -181,9 +181,11 @@ export default function HomePage() {
 
   const [sellMessage, setSellMessage] = useState("");
 
-  const [selectedImage, setSelectedImage] = useState<File | null>(null);
+  const [selectedImages, setSelectedImages] = useState<File[]>([]);
 
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imagePreviews, setImagePreviews] = useState<string[]>([]);
+
+  const imagePreviewUrlsRef = useRef<string[]>([]);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -195,27 +197,17 @@ export default function HomePage() {
 
   }, []);
 
-  const clearSelectedImage = useCallback(() => {
+  const clearSelectedImages = useCallback(() => {
 
-    setSelectedImage(null);
+    imagePreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
 
-    setImagePreview((currentPreview) => {
+    imagePreviewUrlsRef.current = [];
 
-      if (currentPreview) {
+    setSelectedImages([]);
 
-        URL.revokeObjectURL(currentPreview);
+    setImagePreviews([]);
 
-      }
-
-      return null;
-
-    });
-
-    if (imageInputRef.current) {
-
-      imageInputRef.current.value = "";
-
-    }
+    if (imageInputRef.current) imageInputRef.current.value = "";
 
   }, []);
 
@@ -258,9 +250,9 @@ export default function HomePage() {
 
     setSellMessage("");
 
-    clearSelectedImage();
+    clearSelectedImages();
 
-  }, [sellSubmitting, clearSelectedImage]);
+  }, [sellSubmitting, clearSelectedImages]);
 
   useEffect(() => {
     let mounted = true;
@@ -326,7 +318,7 @@ export default function HomePage() {
 
         setSellMessage("");
 
-        clearSelectedImage();
+        clearSelectedImages();
 
       }
 
@@ -342,21 +334,19 @@ export default function HomePage() {
 
     };
 
-  }, [sellFormOpen, sellSubmitting, clearSelectedImage]);
+  }, [sellFormOpen, sellSubmitting, clearSelectedImages]);
 
   useEffect(() => {
 
     return () => {
 
-      if (imagePreview) {
+      imagePreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
 
-        URL.revokeObjectURL(imagePreview);
-
-      }
+      imagePreviewUrlsRef.current = [];
 
     };
 
-  }, [imagePreview]);
+  }, []);
 
   const loadProducts = useCallback(async () => {
 
@@ -460,42 +450,44 @@ export default function HomePage() {
 
   function handleImageChange(event: React.ChangeEvent<HTMLInputElement>) {
 
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
 
-    if (!file) return;
+    if (files.length === 0) return;
 
     const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
 
-    if (!allowedTypes.includes(file.type)) {
-
-      setSellMessage("Choose a JPG, PNG, or WebP image.");
-
+    if (files.length > 6) {
+      setSellMessage("Choose up to 6 product photos.");
       event.target.value = "";
-
       return;
-
     }
 
-    if (file.size > 5 * 1024 * 1024) {
-
-      setSellMessage("Image size must be 5 MB or less.");
-
+    const invalidFile = files.find((file) => !allowedTypes.includes(file.type));
+    if (invalidFile) {
+      setSellMessage("Use JPG, PNG or WebP photos only.");
       event.target.value = "";
-
       return;
-
     }
 
-    if (imagePreview) {
-
-      URL.revokeObjectURL(imagePreview);
-
+    const oversizedFile = files.find((file) => file.size > 5 * 1024 * 1024);
+    if (oversizedFile) {
+      setSellMessage("Each product photo must be 5 MB or smaller.");
+      event.target.value = "";
+      return;
     }
 
-    setSelectedImage(file);
+    const totalSize = files.reduce((total, file) => total + file.size, 0);
+    if (totalSize > 20 * 1024 * 1024) {
+      setSellMessage("The combined photo size must be 20 MB or smaller.");
+      event.target.value = "";
+      return;
+    }
 
-    setImagePreview(URL.createObjectURL(file));
-
+    imagePreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    const previews = files.map((file) => URL.createObjectURL(file));
+    imagePreviewUrlsRef.current = previews;
+    setSelectedImages(files);
+    setImagePreviews(previews);
     setSellMessage("");
 
   }
@@ -537,9 +529,9 @@ export default function HomePage() {
 
     const description = String(formData.get("description") ?? "").trim();
 
-    if (!selectedImage) {
+    if (selectedImages.length < 1 || selectedImages.length > 6) {
 
-      setSellMessage("Please select a product image before publishing.");
+      setSellMessage("Please select between 1 and 6 product photos.");
 
       return;
 
@@ -579,7 +571,7 @@ export default function HomePage() {
 
       // FastAPI expects the multipart field to be named `images` (list[UploadFile]).
 
-      uploadData.append("images", selectedImage);
+      selectedImages.forEach((image) => uploadData.append("images", image));
 
       const checkoutResponse = await fetch(`${apiUrl}/api/listings/checkout`, {
 
@@ -699,7 +691,7 @@ export default function HomePage() {
 
             form.reset();
 
-            clearSelectedImage();
+            clearSelectedImages();
 
             await loadProducts();
 
@@ -1718,6 +1710,46 @@ export default function HomePage() {
 
                     </div>
 
+                    <a
+
+                      href={`/listing/${product.id}`}
+
+                      className="product-details-link"
+
+                      style={{
+
+                        display: "inline-flex",
+
+                        width: "100%",
+
+                        alignItems: "center",
+
+                        justifyContent: "space-between",
+
+                        gap: 10,
+
+                        margin: "4px 0 10px",
+
+                        padding: "10px 0",
+
+                        borderTop: "1px solid rgba(255,255,255,0.08)",
+
+                        color: "#b9ff39",
+
+                        fontSize: 11,
+
+                        fontWeight: 800,
+
+                        textDecoration: "none",
+
+                      }}
+
+                    >
+
+                      View full details <ArrowUpRight size={15} />
+
+                    </a>
+
                     <button
 
                       type="button"
@@ -2066,68 +2098,41 @@ export default function HomePage() {
 
               <label>
 
-                Product image
+                Product photos (1–6)
 
                 <input
-
                   ref={imageInputRef}
-
-                  name="image"
-
+                  name="images"
                   type="file"
-
                   accept="image/jpeg,image/png,image/webp"
-
+                  multiple
+                  required
                   onChange={handleImageChange}
-
                 />
 
                 <small>
-
-                  Choose a JPG, PNG or WebP product photo. Maximum file size:
-
-                  5 MB.
-
+                  Choose 1–6 JPG, PNG or WebP photos. Maximum 5 MB per photo and 20 MB combined. The ₹79 advertisement fee is charged once per listing.
                 </small>
 
-                {imagePreview && (
-
-                  <div className="sell-image-preview">
-
-                    <img src={imagePreview} alt="Selected product preview" />
-
-                    <div className="sell-image-preview-info">
-
-                      <strong>{selectedImage?.name}</strong>
-
-                      <small>
-
-                        {selectedImage
-
-                          ? `${(selectedImage.size / 1024 / 1024).toFixed(2)} MB`
-
-                          : ""}
-
-                      </small>
-
-                      <button
-
-                        type="button"
-
-                        onClick={clearSelectedImage}
-
-                        disabled={sellSubmitting}
-
-                      >
-
-                        Remove image
-
-                      </button>
-
-                    </div>
-
+                {imagePreviews.length > 0 && (
+                  <div className="sell-image-preview-grid">
+                    {imagePreviews.map((preview, index) => (
+                      <div className="sell-image-preview" key={preview}>
+                        <img src={preview} alt={`Product photo preview ${index + 1}`} />
+                        <div className="sell-image-preview-info">
+                          <strong>{selectedImages[index]?.name}</strong>
+                          <small>{selectedImages[index] ? `${(selectedImages[index].size / 1024 / 1024).toFixed(2)} MB` : ""}</small>
+                        </div>
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={clearSelectedImages}
+                      disabled={sellSubmitting}
+                    >
+                      Remove all photos
+                    </button>
                   </div>
-
                 )}
 
               </label>

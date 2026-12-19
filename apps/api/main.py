@@ -18,6 +18,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request as FastAPIRequest,
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
@@ -57,6 +58,10 @@ class Settings(BaseSettings):
     razorpay_key_secret: str | None = Field(
         default=None,
         validation_alias="RAZORPAY_KEY_SECRET",
+    )
+    razorpay_webhook_secret: str | None = Field(
+        default=None,
+        validation_alias="RAZORPAY_WEBHOOK_SECRET",
     )
     admin_user_ids: str = Field(
         default="",
@@ -150,6 +155,23 @@ class ListingCreate(BaseModel):
     condition: Literal["New", "Like New", "Good", "Fair"]
     location: str = Field(min_length=2, max_length=120)
     description: str = Field(min_length=10, max_length=2000)
+
+
+class ListingReportCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    reason: Literal[
+        "scam_or_fraud",
+        "prohibited_item",
+        "misleading_information",
+        "duplicate_listing",
+        "other",
+    ]
+    details: str = Field(default="", max_length=1000)
+
+
+class ListingReportDecision(BaseModel):
+    status: Literal["reviewing", "resolved", "dismissed"]
 
 
 class PaymentVerify(BaseModel):
@@ -437,6 +459,7 @@ def razorpay_request(
     method: str,
     path: str,
     payload: dict | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict:
     key_id, key_secret = require_razorpay_settings()
 
@@ -461,6 +484,7 @@ def razorpay_request(
                 if data is not None
                 else {}
             ),
+            **(extra_headers or {}),
         },
         method=method.upper(),
     )
@@ -565,6 +589,256 @@ def upload_listing_images(images: list[UploadFile]) -> list[str]:
         )
 
     return urls
+
+
+def _json_value(value, fallback):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return fallback
+    return value if value is not None else fallback
+
+
+def finalize_captured_listing_payment(connection, payment: dict, order=None) -> dict:
+    """Create exactly one pending-review listing for a captured ₹79 order."""
+    order_id = str(payment.get("order_id") or "").strip()
+    payment_id = str(payment.get("id") or "").strip()
+
+    if not order_id or not payment_id:
+        raise HTTPException(status_code=400, detail="Captured payment is missing its order or payment ID.")
+    if payment.get("status") != "captured":
+        raise HTTPException(status_code=409, detail="Payment has not been captured.")
+    if str(payment.get("currency") or "INR").upper() != "INR":
+        raise HTTPException(status_code=400, detail="Payment currency does not match INR.")
+
+    if order is None:
+        order = connection.execute(
+            """
+            SELECT * FROM listing_payment_orders
+            WHERE razorpay_order_id = %s
+            FOR UPDATE
+            """,
+            (order_id,),
+        ).fetchone()
+    else:
+        # Always refresh the row under a lock; callers may have read it earlier.
+        order = connection.execute(
+            """
+            SELECT * FROM listing_payment_orders
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (order["id"],),
+        ).fetchone()
+
+    if not order:
+        raise HTTPException(status_code=404, detail="MINX payment order was not found.")
+    if str(order["razorpay_order_id"]) != order_id:
+        raise HTTPException(status_code=400, detail="Payment does not match the stored checkout order.")
+    if int(payment.get("amount") or 0) != int(order["amount_paise"]):
+        raise HTTPException(status_code=400, detail="Payment amount does not match the ₹79 listing fee.")
+
+    if order["payment_status"] == "paid" and order.get("listing_id"):
+        if order.get("payment_id") and str(order["payment_id"]) != payment_id:
+            raise HTTPException(status_code=409, detail="This checkout order is already linked to another payment.")
+        return {
+            "listing_id": str(order["listing_id"]),
+            "status": "pending_review",
+            "already_processed": True,
+        }
+
+    if order.get("refund_status") == "processed" or order["payment_status"] == "refunded":
+        raise HTTPException(status_code=409, detail="This payment has already been refunded and cannot publish a listing.")
+
+    listing_payload = _json_value(order.get("listing_payload"), {})
+    image_urls = _json_value(order.get("image_urls"), [])
+    if not isinstance(listing_payload, dict) or not isinstance(image_urls, list) or not image_urls:
+        raise HTTPException(status_code=500, detail="Stored advertisement details are incomplete. Contact MINX support.")
+
+    seller_user_id = str(order["seller_auth_user_id"])
+    seller_id = ensure_seller_profile(
+        connection,
+        {"id": seller_user_id, "email": "", "user_metadata": {}},
+    )
+    category = resolve_category(connection, str(listing_payload.get("category_id") or ""))
+    if not category:
+        raise HTTPException(status_code=422, detail="The selected category no longer exists.")
+
+    listing = connection.execute(
+        """
+        INSERT INTO listings (
+            seller_id, title, description, category_id, price,
+            condition, location, status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending_review')
+        RETURNING id, title
+        """,
+        (
+            seller_id,
+            str(listing_payload.get("title") or "").strip(),
+            str(listing_payload.get("description") or "").strip(),
+            category["id"],
+            Decimal(str(listing_payload.get("price"))),
+            str(listing_payload.get("condition") or "Good"),
+            str(listing_payload.get("location") or "").strip(),
+        ),
+    ).fetchone()
+
+    for order_index, image_url in enumerate(image_urls):
+        connection.execute(
+            """
+            INSERT INTO listing_images (listing_id, image_url, display_order)
+            VALUES (%s, %s, %s)
+            """,
+            (listing["id"], str(image_url), order_index),
+        )
+
+    connection.execute(
+        """
+        UPDATE listing_payment_orders
+        SET payment_status = 'paid',
+            payment_id = %s,
+            listing_id = %s,
+            review_status = 'pending_review',
+            failure_reason = NULL,
+            captured_at = COALESCE(captured_at, NOW()),
+            updated_at = NOW()
+        WHERE id = %s
+        """,
+        (payment_id, str(listing["id"]), order["id"]),
+    )
+
+    return {
+        "listing_id": str(listing["id"]),
+        "status": "pending_review",
+        "already_processed": False,
+    }
+
+
+def _refund_status_from_provider(status: str | None) -> str:
+    value = (status or "").lower()
+    if value == "processed":
+        return "processed"
+    if value == "failed":
+        return "failed"
+    return "pending"
+
+
+def initiate_listing_refund(payment_order_id: str) -> dict:
+    """Initiate/retry the same full refund using a persisted idempotency key."""
+    with get_connection() as connection:
+        with connection.transaction():
+            order = connection.execute(
+                """
+                SELECT * FROM listing_payment_orders
+                WHERE id::text = %s
+                FOR UPDATE
+                """,
+                (str(payment_order_id),),
+            ).fetchone()
+
+            if not order:
+                raise HTTPException(status_code=404, detail="Listing payment record was not found.")
+            if order.get("refund_status") == "processed":
+                return {"refund_status": "processed", "refund_id": order.get("refund_id")}
+            if order.get("review_status") != "rejected":
+                raise HTTPException(status_code=409, detail="Only rejected advertisements are eligible for an automatic refund.")
+            if order.get("payment_status") not in ("paid", "refunded") or not order.get("payment_id"):
+                connection.execute(
+                    """
+                    UPDATE listing_payment_orders
+                    SET refund_status = 'failed',
+                        refund_error = 'Captured payment reference is missing; MINX support must reconcile this order.',
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (order["id"],),
+                )
+                return {"refund_status": "failed", "refund_id": None}
+
+            # A provider-confirmed pending refund must be reconciled by webhook,
+            # not submitted as a second refund.
+            if order.get("refund_status") == "pending" and order.get("refund_id"):
+                return {"refund_status": "pending", "refund_id": order.get("refund_id")}
+
+            idempotency_key = order.get("refund_idempotency_key") or (
+                "minx_refund_" + str(order["id"]).replace("-", "")
+            )
+            connection.execute(
+                """
+                UPDATE listing_payment_orders
+                SET refund_status = 'processing',
+                    refund_idempotency_key = %s,
+                    refund_error = NULL,
+                    refund_requested_at = COALESCE(refund_requested_at, NOW()),
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (idempotency_key, order["id"]),
+            )
+            payment_id = str(order["payment_id"])
+            amount_paise = int(order["amount_paise"])
+            listing_id = str(order.get("listing_id") or "")
+
+    try:
+        refund = razorpay_request(
+            "POST",
+            f"/payments/{payment_id}/refund",
+            {
+                "amount": amount_paise,
+                "notes": {
+                    "purpose": "MINX automatic listing rejection refund",
+                    "listing_id": listing_id,
+                },
+            },
+            extra_headers={"X-Refund-Idempotency": idempotency_key},
+        )
+    except HTTPException as exc:
+        # Keep a durable failure for the seller and admin. Retrying this record
+        # reuses the same Razorpay idempotency key, preventing double refunds.
+        with get_connection() as connection:
+            connection.execute(
+                """
+                UPDATE listing_payment_orders
+                SET refund_status = CASE WHEN refund_status = 'processed' THEN refund_status ELSE 'failed' END,
+                    refund_error = %s,
+                    updated_at = NOW()
+                WHERE id::text = %s
+                """,
+                (str(exc.detail)[:1000], str(payment_order_id)),
+            )
+        return {"refund_status": "failed", "refund_id": None, "error": str(exc.detail)}
+
+    provider_status = _refund_status_from_provider(refund.get("status"))
+    refund_id = str(refund.get("id") or "") or None
+    error_text = str(refund.get("error_reason") or refund.get("error_description") or "")[:1000] or None
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE listing_payment_orders
+            SET refund_status = CASE
+                    WHEN refund_status IN ('processed', 'failed') THEN refund_status
+                    ELSE %s
+                END,
+                refund_id = COALESCE(refund_id, %s),
+                refund_error = CASE WHEN %s = 'failed' THEN %s ELSE NULL END,
+                payment_status = CASE WHEN %s = 'processed' THEN 'refunded' ELSE payment_status END,
+                refunded_at = CASE WHEN %s = 'processed' THEN COALESCE(refunded_at, NOW()) ELSE refunded_at END,
+                updated_at = NOW()
+            WHERE id::text = %s
+            """,
+            (
+                provider_status,
+                refund_id,
+                provider_status,
+                error_text,
+                provider_status,
+                provider_status,
+                str(payment_order_id),
+            ),
+        )
+    return {"refund_status": provider_status, "refund_id": refund_id}
 
 
 @app.get("/")
@@ -707,6 +981,167 @@ def get_listings(
         raise HTTPException(
             status_code=500,
             detail="Unable to load listings.",
+        ) from exc
+
+
+@app.get("/api/listings/{listing_id}")
+def get_listing_detail(listing_id: int):
+    """Return one active listing with its ordered image gallery and public seller name."""
+    if listing_id <= 0:
+        raise HTTPException(status_code=422, detail="Invalid listing ID.")
+
+    try:
+        with get_connection() as connection:
+            row = connection.execute(
+                """
+                SELECT
+                    l.id,
+                    l.title,
+                    l.description,
+                    l.category_id,
+                    c.name AS category,
+                    l.price,
+                    l.condition,
+                    l.location,
+                    l.created_at,
+                    l.seller_id,
+                    COALESCE(NULLIF(p.full_name, ''), 'MINX Member') AS seller_name,
+                    COALESCE(
+                        (
+                            SELECT json_agg(
+                                json_build_object(
+                                    'url', li.image_url,
+                                    'display_order', li.display_order
+                                )
+                                ORDER BY li.display_order ASC, li.created_at ASC
+                            )
+                            FROM listing_images li
+                            WHERE li.listing_id = l.id
+                        ),
+                        '[]'::json
+                    ) AS images
+                FROM listings l
+                JOIN categories c ON c.id = l.category_id
+                LEFT JOIN profiles p ON p.id = l.seller_id
+                WHERE l.id = %s
+                  AND l.status = 'active'
+                LIMIT 1
+                """,
+                (listing_id,),
+            ).fetchone()
+
+        if not row:
+            raise HTTPException(
+                status_code=404,
+                detail="This listing is no longer available.",
+            )
+
+        images = row.get("images") or []
+        if isinstance(images, str):
+            try:
+                images = json.loads(images)
+            except json.JSONDecodeError:
+                images = []
+
+        item = listing_response(
+            row,
+            row["category"],
+            (images[0].get("url") if images and isinstance(images[0], dict) else "") or "",
+        )
+        item["images"] = images if isinstance(images, list) else []
+        item["seller"] = {
+            "id": str(row["seller_id"]) if row.get("seller_id") else None,
+            "name": row.get("seller_name") or "MINX Member",
+        }
+
+        return {"item": item}
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Listing detail query failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to load this listing.",
+        ) from exc
+
+
+@app.post("/api/listings/{listing_id}/report", status_code=201)
+def report_listing(
+    listing_id: int,
+    payload: ListingReportCreate,
+    user: dict = Depends(get_current_user),
+):
+    """Record one report per signed-in member and listing for admin moderation."""
+    if listing_id <= 0:
+        raise HTTPException(status_code=422, detail="Invalid listing ID.")
+
+    try:
+        with get_connection() as connection:
+            with connection.transaction():
+                reporter_id = ensure_seller_profile(connection, user)
+                listing = connection.execute(
+                    """
+                    SELECT id, seller_id
+                    FROM listings
+                    WHERE id = %s AND status = 'active'
+                    FOR SHARE
+                    """,
+                    (listing_id,),
+                ).fetchone()
+
+                if not listing:
+                    raise HTTPException(
+                        status_code=404,
+                        detail="This listing is no longer available.",
+                    )
+
+                if str(listing["seller_id"]) == reporter_id:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="You cannot report your own listing.",
+                    )
+
+                report = connection.execute(
+                    """
+                    INSERT INTO listing_reports (
+                        listing_id, reporter_id, reason, details
+                    )
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (listing_id, reporter_id) DO NOTHING
+                    RETURNING id, status, created_at
+                    """,
+                    (
+                        listing_id,
+                        reporter_id,
+                        payload.reason,
+                        payload.details.strip(),
+                    ),
+                ).fetchone()
+
+                if not report:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="You have already reported this listing.",
+                    )
+
+        return {
+            "message": "Thank you. Your report has been sent to MINX for review.",
+            "report": {
+                "id": int(report["id"]),
+                "listing_id": listing_id,
+                "status": report["status"],
+                "created_at": report["created_at"].isoformat() if report["created_at"] else None,
+            },
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Listing report submission failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to submit this report. Please try again.",
         ) from exc
 
 
@@ -884,226 +1319,297 @@ def verify_listing_payment(
         hashlib.sha256,
     ).hexdigest()
 
-    if not hmac.compare_digest(
-        expected_signature,
-        payload.razorpay_signature,
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Payment signature verification failed.",
-        )
+    if not hmac.compare_digest(expected_signature, payload.razorpay_signature):
+        raise HTTPException(status_code=400, detail="Payment signature verification failed.")
 
-    with get_connection() as connection:
-        payment_order = connection.execute(
-            """
-            SELECT *
-            FROM listing_payment_orders
-            WHERE razorpay_order_id = %s
-              AND seller_auth_user_id = %s
-            """,
-            (
-                payload.razorpay_order_id,
-                str(user["id"]),
-            ),
-        ).fetchone()
-
-    if not payment_order:
-        raise HTTPException(
-            status_code=404,
-            detail="Payment order was not found for this account.",
-        )
-
-    if (
-        payment_order["payment_status"] == "paid"
-        and payment_order.get("listing_id")
-    ):
-        return {
-            "message": (
-                "Payment was already verified. "
-                "Your ad is awaiting admin review."
-            ),
-            "listing_id": payment_order["listing_id"],
-            "status": "pending_review",
-        }
-
-    payment = razorpay_request(
-        "GET",
-        f"/payments/{payload.razorpay_payment_id}",
-    )
-
+    payment = razorpay_request("GET", f"/payments/{payload.razorpay_payment_id}")
     if payment.get("order_id") != payload.razorpay_order_id:
-        raise HTTPException(
-            status_code=400,
-            detail="This payment does not belong to the checkout order.",
-        )
-
-    if payment.get("status") != "captured":
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Payment is not captured yet. If money was deducted, "
-                "wait briefly and retry verification."
-            ),
-        )
-
-    if int(payment.get("amount", 0)) != int(
-        payment_order["amount_paise"]
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="The payment amount does not match the listing fee.",
-        )
-
-    listing_payload = payment_order["listing_payload"]
-    image_urls = payment_order["image_urls"]
-
-    if isinstance(listing_payload, str):
-        listing_payload = json.loads(listing_payload)
-
-    if isinstance(image_urls, str):
-        image_urls = json.loads(image_urls)
+        raise HTTPException(status_code=400, detail="This payment does not belong to the checkout order.")
 
     try:
         with get_connection() as connection:
             with connection.transaction():
-                locked_order = connection.execute(
+                order = connection.execute(
                     """
-                    SELECT *
-                    FROM listing_payment_orders
-                    WHERE id = %s
+                    SELECT * FROM listing_payment_orders
+                    WHERE razorpay_order_id = %s
+                      AND seller_auth_user_id = %s
                     FOR UPDATE
                     """,
-                    (payment_order["id"],),
+                    (payload.razorpay_order_id, str(user["id"])),
                 ).fetchone()
-
-                if (
-                    locked_order["payment_status"] == "paid"
-                    and locked_order.get("listing_id")
-                ):
-                    return {
-                        "message": (
-                            "Payment was already verified. "
-                            "Your ad is awaiting admin review."
-                        ),
-                        "listing_id": locked_order["listing_id"],
-                        "status": "pending_review",
-                    }
-
-                seller_id = ensure_seller_profile(
-                    connection,
-                    user,
-                )
-
-                category = resolve_category(
-                    connection,
-                    listing_payload["category_id"],
-                )
-
-                if not category:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=(
-                            "The selected category no longer exists."
-                        ),
-                    )
-
-                listing = connection.execute(
-                    """
-                    INSERT INTO listings (
-                        seller_id,
-                        title,
-                        description,
-                        category_id,
-                        price,
-                        condition,
-                        location,
-                        status
-                    )
-                    VALUES (
-                        %s, %s, %s, %s, %s, %s, %s,
-                        'pending_review'
-                    )
-                    RETURNING
-                        id,
-                        title,
-                        description,
-                        category_id,
-                        price,
-                        condition,
-                        location,
-                        created_at
-                    """,
-                    (
-                        seller_id,
-                        listing_payload["title"],
-                        listing_payload["description"],
-                        category["id"],
-                        Decimal(listing_payload["price"]),
-                        listing_payload["condition"],
-                        listing_payload["location"],
-                    ),
-                ).fetchone()
-
-                for order_index, image_url in enumerate(image_urls):
-                    connection.execute(
-                        """
-                        INSERT INTO listing_images (
-                            listing_id,
-                            image_url,
-                            display_order
-                        )
-                        VALUES (%s, %s, %s)
-                        """,
-                        (
-                            listing["id"],
-                            image_url,
-                            order_index,
-                        ),
-                    )
-
-                connection.execute(
-                    """
-                    UPDATE listing_payment_orders
-                    SET
-                        payment_status = 'paid',
-                        payment_id = %s,
-                        listing_id = %s,
-                        review_status = 'pending_review',
-                        updated_at = NOW()
-                    WHERE id = %s
-                    """,
-                    (
-                        payload.razorpay_payment_id,
-                        str(listing["id"]),
-                        payment_order["id"],
-                    ),
-                )
+                if not order:
+                    raise HTTPException(status_code=404, detail="Payment order was not found for this account.")
+                result = finalize_captured_listing_payment(connection, payment, order)
 
         return {
-            "message": (
-                "Payment verified. Your ad has been submitted "
-                "for admin review."
-            ),
-            "listing_id": str(listing["id"]),
-            "status": "pending_review",
+            "message": "Payment verified. Your advertisement is awaiting admin review.",
+            **result,
+            "fee_inr": str(LISTING_FEE_INR),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Payment verification failed after provider confirmation: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Payment was captured but the advertisement could not be finalized. MINX will retry via payment webhook; contact support if it remains pending.",
+        ) from exc
+
+
+@app.post("/api/payments/webhook")
+async def razorpay_payment_webhook(request: FastAPIRequest):
+    """Verify Razorpay's raw-body signature and process payment/refund events once."""
+    webhook_secret = settings.razorpay_webhook_secret
+    if not webhook_secret:
+        raise HTTPException(status_code=503, detail="Razorpay webhook is not configured.")
+
+    raw_body = await request.body()
+    supplied_signature = request.headers.get("X-Razorpay-Signature", "")
+    event_id = request.headers.get("x-razorpay-event-id", "").strip()
+    if not supplied_signature or not event_id:
+        raise HTTPException(status_code=400, detail="Webhook signature or event ID is missing.")
+
+    expected_signature = hmac.new(
+        webhook_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_signature, supplied_signature):
+        raise HTTPException(status_code=400, detail="Invalid Razorpay webhook signature.")
+
+    try:
+        event = json.loads(raw_body.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook JSON payload.") from exc
+
+    event_type = str(event.get("event") or "")
+    payload = event.get("payload") or {}
+
+    try:
+        with get_connection() as connection:
+            with connection.transaction():
+                inserted = connection.execute(
+                    """
+                    INSERT INTO razorpay_webhook_events (event_id, event_type)
+                    VALUES (%s, %s)
+                    ON CONFLICT (event_id) DO NOTHING
+                    RETURNING event_id
+                    """,
+                    (event_id, event_type or "unknown"),
+                ).fetchone()
+                if not inserted:
+                    return {"status": "duplicate", "event_id": event_id}
+
+                if event_type == "payment.captured":
+                    payment_entity = ((payload.get("payment") or {}).get("entity") or {})
+                    payment_order = connection.execute(
+                        """
+                        SELECT * FROM listing_payment_orders
+                        WHERE razorpay_order_id = %s
+                        FOR UPDATE
+                        """,
+                        (str(payment_entity.get("order_id") or ""),),
+                    ).fetchone()
+                    if not payment_order:
+                        raise HTTPException(status_code=404, detail="MINX checkout order was not found for this captured payment.")
+                    finalize_captured_listing_payment(connection, payment_entity, payment_order)
+
+                elif event_type == "payment.failed":
+                    payment_entity = ((payload.get("payment") or {}).get("entity") or {})
+                    failure = str(
+                        payment_entity.get("error_description")
+                        or payment_entity.get("error_reason")
+                        or "Payment attempt failed. You can retry from Seller Payments."
+                    )[:1000]
+                    connection.execute(
+                        """
+                        UPDATE listing_payment_orders
+                        SET failure_reason = %s, updated_at = NOW()
+                        WHERE razorpay_order_id = %s
+                          AND payment_status = 'created'
+                        """,
+                        (failure, str(payment_entity.get("order_id") or "")),
+                    )
+
+                elif event_type in ("refund.created", "refund.processed", "refund.failed"):
+                    refund_entity = ((payload.get("refund") or {}).get("entity") or {})
+                    payment_id = str(refund_entity.get("payment_id") or "")
+                    refund_id = str(refund_entity.get("id") or "") or None
+                    if payment_id:
+                        if event_type == "refund.processed":
+                            state = "processed"
+                        elif event_type == "refund.failed":
+                            state = "failed"
+                        else:
+                            state = "pending"
+                        error_text = str(
+                            refund_entity.get("error_description")
+                            or refund_entity.get("error_reason")
+                            or ""
+                        )[:1000] or None
+                        connection.execute(
+                            """
+                            UPDATE listing_payment_orders
+                            SET refund_status = CASE WHEN refund_status = 'processed' THEN 'processed' WHEN refund_status = 'failed' AND %s = 'pending' THEN 'failed' ELSE %s END,
+                                refund_id = COALESCE(refund_id, %s),
+                                refund_error = CASE WHEN %s = 'failed' THEN %s ELSE NULL END,
+                                payment_status = CASE WHEN %s = 'processed' THEN 'refunded' ELSE payment_status END,
+                                refunded_at = CASE WHEN %s = 'processed' THEN COALESCE(refunded_at, NOW()) ELSE refunded_at END,
+                                updated_at = NOW()
+                            WHERE payment_id = %s
+                            """,
+                            (state, state, refund_id, state, error_text, state, state, payment_id),
+                        )
+
+                connection.execute(
+                    "UPDATE razorpay_webhook_events SET processed_at = NOW() WHERE event_id = %s",
+                    (event_id,),
+                )
+
+        return {"status": "processed", "event": event_type, "event_id": event_id}
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Razorpay webhook processing failed for event {event_id}: {exc}")
+        raise HTTPException(status_code=500, detail="Webhook processing failed; Razorpay may retry delivery.") from exc
+
+
+@app.get("/api/my/payment-orders")
+def get_my_payment_orders(user: dict = Depends(get_current_user)):
+    """Return payment and refund statuses for the authenticated seller only."""
+    try:
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    id,
+                    razorpay_order_id,
+                    amount_paise,
+                    listing_id,
+                    listing_payload->>'title' AS listing_title,
+                    payment_status,
+                    review_status,
+                    failure_reason,
+                    refund_status,
+                    refund_id,
+                    refund_error,
+                    created_at,
+                    updated_at,
+                    refunded_at
+                FROM listing_payment_orders
+                WHERE seller_auth_user_id = %s
+                ORDER BY created_at DESC
+                LIMIT 200
+                """,
+                (str(user["id"]),),
+            ).fetchall()
+
+        return {
+            "items": [
+                {
+                    **row,
+                    "id": str(row["id"]),
+                    "amount_inr": round(int(row["amount_paise"]) / 100, 2),
+                    "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+                    "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
+                    "refunded_at": row["refunded_at"].isoformat() if row.get("refunded_at") else None,
+                }
+                for row in rows
+            ],
+            "count": len(rows),
+        }
+    except Exception as exc:
+        print(f"Seller payment history query failed: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to load your payment history.") from exc
+
+
+@app.post("/api/my/payment-orders/{payment_order_id}/resume")
+def resume_listing_payment(
+    payment_order_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """Resume an unpaid Razorpay order or recover a captured payment after a closed browser."""
+    try:
+        with get_connection() as connection:
+            order = connection.execute(
+                """
+                SELECT * FROM listing_payment_orders
+                WHERE id::text = %s AND seller_auth_user_id = %s
+                """,
+                (payment_order_id, str(user["id"])),
+            ).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Payment order was not found for this account.")
+        if order.get("listing_id") and order.get("payment_status") == "paid":
+            return {"status": "pending_review", "listing_id": str(order["listing_id"]), "message": "Your advertisement is already submitted for review."}
+        if order.get("payment_status") not in ("created", "failed"):
+            raise HTTPException(status_code=409, detail="This payment order cannot be resumed.")
+
+        provider_order = razorpay_request("GET", f"/orders/{order['razorpay_order_id']}")
+        if provider_order.get("status") == "paid":
+            payments_result = razorpay_request("GET", f"/orders/{order['razorpay_order_id']}/payments")
+            payment_items = payments_result.get("items") or []
+            captured = next((item for item in payment_items if item.get("status") == "captured"), None)
+            if captured:
+                with get_connection() as connection:
+                    with connection.transaction():
+                        result = finalize_captured_listing_payment(connection, captured, order)
+                return {"status": "pending_review", **result, "message": "Captured payment recovered and advertisement submitted for review."}
+            raise HTTPException(status_code=409, detail="Razorpay marks this order paid, but its captured payment is not yet available. Refresh shortly.")
+
+        if provider_order.get("status") not in ("created", "attempted"):
+            raise HTTPException(status_code=409, detail="This Razorpay checkout is no longer available. Please contact MINX support.")
+
+        with get_connection() as connection:
+            connection.execute(
+                """
+                UPDATE listing_payment_orders
+                SET payment_status = 'created', failure_reason = NULL, updated_at = NOW()
+                WHERE id::text = %s AND seller_auth_user_id = %s
+                """,
+                (payment_order_id, str(user["id"])),
+            )
+        return {
+            "status": "checkout_ready",
+            "key_id": settings.razorpay_key_id,
+            "order_id": str(order["razorpay_order_id"]),
+            "amount": int(order["amount_paise"]),
+            "currency": "INR",
             "fee_inr": str(LISTING_FEE_INR),
         }
 
     except HTTPException:
         raise
-
     except Exception as exc:
-        print(
-            f"Payment verified but listing submission failed: {exc}"
-        )
+        print(f"Seller payment resume failed: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to resume this payment.") from exc
 
-        raise HTTPException(
-            status_code=500,
-            detail=(
-                "Payment was verified, but the ad could not be submitted. "
-                "Contact MINX support with your payment ID."
-            ),
-        ) from exc
+
+@app.post("/api/admin/listings/{listing_id}/refund/retry")
+def retry_listing_refund(
+    listing_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """Admin recovery endpoint for a rejected ad whose refund needs retry/reconciliation."""
+    require_admin(user)
+    try:
+        with get_connection() as connection:
+            order = connection.execute(
+                "SELECT id FROM listing_payment_orders WHERE listing_id = %s",
+                (str(listing_id),),
+            ).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Payment record for this listing was not found.")
+        result = initiate_listing_refund(str(order["id"]))
+        return {"listing_id": str(listing_id), **result}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Admin refund retry failed: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to retry this refund.") from exc
+
 
 
 def require_admin(user: dict) -> None:
@@ -1118,6 +1624,157 @@ def require_admin(user: dict) -> None:
             status_code=403,
             detail="Admin access is required.",
         )
+
+
+@app.get("/api/admin/listing-reports")
+def get_listing_reports(
+    user: dict = Depends(get_current_user),
+):
+    """List listing reports for admins only."""
+    require_admin(user)
+
+    try:
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    r.id,
+                    r.listing_id,
+                    l.title AS listing_title,
+                    r.reporter_id,
+                    COALESCE(NULLIF(p.full_name, ''), 'MINX Member') AS reporter_name,
+                    r.reason,
+                    r.details,
+                    r.status,
+                    r.created_at
+                FROM listing_reports r
+                JOIN listings l ON l.id = r.listing_id
+                LEFT JOIN profiles p ON p.id = r.reporter_id
+                ORDER BY r.created_at DESC
+                LIMIT 300
+                """
+            ).fetchall()
+
+        return {
+            "items": [
+                {
+                    **row,
+                    "id": int(row["id"]),
+                    "listing_id": int(row["listing_id"]),
+                    "reporter_id": str(row["reporter_id"]),
+                    "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                }
+                for row in rows
+            ],
+            "count": len(rows),
+        }
+
+    except Exception as exc:
+        print(f"Admin listing reports query failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to load listing reports.",
+        ) from exc
+
+
+@app.patch("/api/admin/listing-reports/{report_id}")
+def update_listing_report(
+    report_id: int,
+    payload: ListingReportDecision,
+    user: dict = Depends(get_current_user),
+):
+    """Update the moderation status of a listing report."""
+    require_admin(user)
+    if report_id <= 0:
+        raise HTTPException(status_code=422, detail="Invalid report ID.")
+
+    try:
+        with get_connection() as connection:
+            report = connection.execute(
+                """
+                UPDATE listing_reports
+                SET status = %s, updated_at = NOW()
+                WHERE id = %s
+                RETURNING id, listing_id, status, updated_at
+                """,
+                (payload.status, report_id),
+            ).fetchone()
+
+        if not report:
+            raise HTTPException(status_code=404, detail="Listing report not found.")
+
+        return {
+            "report": {
+                "id": int(report["id"]),
+                "listing_id": int(report["listing_id"]),
+                "status": report["status"],
+                "updated_at": report["updated_at"].isoformat() if report["updated_at"] else None,
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"Admin listing report update failed: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to update this listing report.",
+        ) from exc
+
+
+@app.get("/api/admin/refunds")
+def get_admin_refunds(user: dict = Depends(get_current_user)):
+    """List rejected listing-fee refunds so admins can reconcile provider failures."""
+    require_admin(user)
+    try:
+        with get_connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    po.id,
+                    po.listing_id,
+                    po.listing_payload->>'title' AS listing_title,
+                    po.payment_id,
+                    po.refund_id,
+                    po.amount_paise,
+                    po.payment_status,
+                    po.refund_status,
+                    po.refund_error,
+                    po.refund_requested_at,
+                    po.refunded_at,
+                    po.updated_at
+                FROM listing_payment_orders po
+                WHERE po.review_status = 'rejected'
+                ORDER BY
+                    CASE po.refund_status
+                        WHEN 'failed' THEN 0
+                        WHEN 'processing' THEN 1
+                        WHEN 'pending' THEN 2
+                        WHEN 'processed' THEN 3
+                        ELSE 4
+                    END,
+                    po.updated_at DESC
+                LIMIT 300
+                """
+            ).fetchall()
+        return {
+            "items": [
+                {
+                    **row,
+                    "id": str(row["id"]),
+                    "listing_id": str(row["listing_id"]) if row.get("listing_id") is not None else None,
+                    "amount_inr": round(int(row["amount_paise"]) / 100, 2),
+                    "refund_requested_at": row["refund_requested_at"].isoformat() if row.get("refund_requested_at") else None,
+                    "refunded_at": row["refunded_at"].isoformat() if row.get("refunded_at") else None,
+                    "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
+                }
+                for row in rows
+            ],
+            "count": len(rows),
+        }
+    except Exception as exc:
+        print(f"Admin refund queue query failed: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to load rejected-ad refunds.") from exc
 
 
 @app.get("/api/admin/listings/pending")
@@ -1242,11 +1899,7 @@ def reject_listing(
     user: dict = Depends(get_current_user),
 ):
     require_admin(user)
-
-    reason = (
-        payload.reason.strip()
-        or "This advertisement did not meet MINX listing requirements."
-    )
+    reason = payload.reason.strip() or "This advertisement did not meet MINX listing requirements."
 
     try:
         with get_connection() as connection:
@@ -1255,57 +1908,66 @@ def reject_listing(
                     """
                     UPDATE listings
                     SET status = 'rejected'
-                    WHERE id::text = %s
-                      AND status = 'pending_review'
+                    WHERE id::text = %s AND status = 'pending_review'
                     RETURNING id, title
                     """,
                     (listing_id,),
                 ).fetchone()
-
                 if not listing:
-                    raise HTTPException(
-                        status_code=404,
-                        detail="Pending advertisement not found.",
+                    raise HTTPException(status_code=404, detail="Pending advertisement not found.")
+
+                payment_order = connection.execute(
+                    """
+                    SELECT id, payment_status, refund_status
+                    FROM listing_payment_orders
+                    WHERE listing_id = %s
+                    FOR UPDATE
+                    """,
+                    (str(listing["id"]),),
+                ).fetchone()
+
+                if payment_order:
+                    stable_refund_key = "minx_refund_" + str(payment_order["id"]).replace("-", "")
+                    connection.execute(
+                        """
+                        UPDATE listing_payment_orders
+                        SET review_status = 'rejected',
+                            rejection_reason = %s,
+                            refund_status = CASE WHEN refund_status = 'processed' THEN 'processed' ELSE 'pending' END,
+                            refund_idempotency_key = COALESCE(refund_idempotency_key, %s),
+                            updated_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (reason, stable_refund_key, payment_order["id"]),
                     )
 
-                connection.execute(
-                    """
-                    UPDATE listing_payment_orders
-                    SET
-                        review_status = 'rejected',
-                        rejection_reason = %s,
-                        updated_at = NOW()
-                    WHERE listing_id = %s
-                    """,
-                    (
-                        reason,
-                        str(listing["id"]),
-                    ),
-                )
+        refund_result = {"refund_status": "not_applicable", "refund_id": None}
+        if payment_order:
+            refund_result = initiate_listing_refund(str(payment_order["id"]))
+
+        if refund_result.get("refund_status") == "processed":
+            message = "Advertisement rejected. The ₹79 listing fee has been refunded."
+        elif refund_result.get("refund_status") == "pending":
+            message = "Advertisement rejected. The ₹79 refund has been initiated and is processing."
+        else:
+            message = "Advertisement rejected. The automatic ₹79 refund needs MINX admin attention; the seller can see its status in Payment History."
 
         return {
-            "message": (
-                "Advertisement rejected and hidden. "
-                "Refund handling must follow MINX's published refund policy."
-            ),
+            "message": message,
             "item": {
                 "id": str(listing["id"]),
                 "title": listing["title"],
                 "status": "rejected",
                 "reason": reason,
+                **refund_result,
             },
         }
 
     except HTTPException:
         raise
-
     except Exception as exc:
-        print(f"Admin rejection failed: {exc}")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to reject advertisement.",
-        ) from exc
+        print(f"Admin rejection/refund processing failed: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to reject advertisement and initiate its refund.") from exc
 
 
 @app.get("/api/my/profile")
@@ -1605,7 +2267,11 @@ def get_my_listings(
                     ) AS images,
                     po.payment_status,
                     po.review_status,
-                    po.rejection_reason
+                    po.rejection_reason,
+                    po.refund_status,
+                    po.refund_id,
+                    po.refund_error,
+                    po.refunded_at
                 FROM listings l
                 JOIN categories c ON c.id = l.category_id
                 LEFT JOIN listing_payment_orders po

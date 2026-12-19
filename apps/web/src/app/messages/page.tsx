@@ -91,6 +91,7 @@ export default function MessagesPage() {
   const [error, setError] = useState("");
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const hasInitializedConversationSelection = useRef(false);
+  const requestedConversationHandled = useRef(false);
 
   const selectedConversation = useMemo(
     () => conversations.find((conversation) => conversation.id === selectedConversationId) ?? null,
@@ -149,7 +150,19 @@ export default function MessagesPage() {
       const items = Array.isArray(result.items) ? result.items : [];
       setConversations(items);
 
+      const requestedConversationId =
+        !requestedConversationHandled.current && typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("conversation")
+          : null;
+      if (requestedConversationId && items.some((item) => item.id === requestedConversationId)) {
+        requestedConversationHandled.current = true;
+      }
+
       setSelectedConversationId((current) => {
+        if (requestedConversationId && items.some((item) => item.id === requestedConversationId)) {
+          hasInitializedConversationSelection.current = true;
+          return requestedConversationId;
+        }
         if (current && items.some((item) => item.id === current)) {
           hasInitializedConversationSelection.current = true;
           return current;
