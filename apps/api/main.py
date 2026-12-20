@@ -27,12 +27,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from psycopg.rows import dict_row
 
+from buyer_subscriptions import (
+    consume_buyer_message_quota,
+    mark_subscription_payment_failed,
+    process_subscription_payment_captured,
+    register_buyer_subscription_routes,
+)
+
 
 API_DIR = Path(__file__).resolve().parent
 
 MAX_IMAGE_SIZE = 5 * 1024 * 1024
 MAX_TOTAL_IMAGE_SIZE = 20 * 1024 * 1024
-MAX_LISTING_IMAGES = 6
+MAX_LISTING_IMAGES = 20
 
 LISTING_FEE_INR = Decimal("79.00")
 LISTING_FEE_PAISE = 7900
@@ -382,9 +389,8 @@ def upload_to_supabase(
         upload_url,
         data=image_bytes,
         headers={
-            "Authorization": (
-                f"Bearer {settings.supabase_service_role_key}"
-            ),
+            # Supabase sb_secret_* keys are API keys, not JWTs.
+            # Send the secret key through apikey only, never as a Bearer token.
             "apikey": settings.supabase_service_role_key,
             "Content-Type": content_type,
             "x-upsert": "false",
@@ -543,7 +549,7 @@ def upload_listing_images(images: list[UploadFile]) -> list[str]:
     if not 1 <= len(images) <= MAX_LISTING_IMAGES:
         raise HTTPException(
             status_code=422,
-            detail="Upload between 1 and 6 product photos.",
+            detail="Upload between 1 and 20 product photos.",
         )
 
     urls: list[str] = []
@@ -1196,7 +1202,7 @@ async def create_listing_checkout(
     if not 1 <= len(images) <= MAX_LISTING_IMAGES:
         raise HTTPException(
             status_code=422,
-            detail="Upload between 1 and 6 product photos.",
+            detail="Upload between 1 and 20 product photos.",
         )
 
     try:
@@ -1407,34 +1413,47 @@ async def razorpay_payment_webhook(request: FastAPIRequest):
 
                 if event_type == "payment.captured":
                     payment_entity = ((payload.get("payment") or {}).get("entity") or {})
-                    payment_order = connection.execute(
-                        """
-                        SELECT * FROM listing_payment_orders
-                        WHERE razorpay_order_id = %s
-                        FOR UPDATE
-                        """,
-                        (str(payment_entity.get("order_id") or ""),),
-                    ).fetchone()
-                    if not payment_order:
-                        raise HTTPException(status_code=404, detail="MINX checkout order was not found for this captured payment.")
-                    finalize_captured_listing_payment(connection, payment_entity, payment_order)
+
+                    # Buyer subscriptions and seller listing fees share Razorpay,
+                    # but they are persisted separately and must never be mixed.
+                    is_subscription = process_subscription_payment_captured(
+                        connection,
+                        payment_entity,
+                    )
+                    if not is_subscription:
+                        payment_order = connection.execute(
+                            """
+                            SELECT * FROM listing_payment_orders
+                            WHERE razorpay_order_id = %s
+                            FOR UPDATE
+                            """,
+                            (str(payment_entity.get("order_id") or ""),),
+                        ).fetchone()
+                        if not payment_order:
+                            raise HTTPException(status_code=404, detail="MINX checkout order was not found for this captured payment.")
+                        finalize_captured_listing_payment(connection, payment_entity, payment_order)
 
                 elif event_type == "payment.failed":
                     payment_entity = ((payload.get("payment") or {}).get("entity") or {})
-                    failure = str(
-                        payment_entity.get("error_description")
-                        or payment_entity.get("error_reason")
-                        or "Payment attempt failed. You can retry from Seller Payments."
-                    )[:1000]
-                    connection.execute(
-                        """
-                        UPDATE listing_payment_orders
-                        SET failure_reason = %s, updated_at = NOW()
-                        WHERE razorpay_order_id = %s
-                          AND payment_status = 'created'
-                        """,
-                        (failure, str(payment_entity.get("order_id") or "")),
+                    is_subscription = mark_subscription_payment_failed(
+                        connection,
+                        payment_entity,
                     )
+                    if not is_subscription:
+                        failure = str(
+                            payment_entity.get("error_description")
+                            or payment_entity.get("error_reason")
+                            or "Payment attempt failed. You can retry from Seller Payments."
+                        )[:1000]
+                        connection.execute(
+                            """
+                            UPDATE listing_payment_orders
+                            SET failure_reason = %s, updated_at = NOW()
+                            WHERE razorpay_order_id = %s
+                              AND payment_status = 'created'
+                            """,
+                            (failure, str(payment_entity.get("order_id") or "")),
+                        )
 
                 elif event_type in ("refund.created", "refund.processed", "refund.failed"):
                     refund_entity = ((payload.get("refund") or {}).get("entity") or {})
@@ -2511,6 +2530,19 @@ def get_profile_id(connection, user: dict) -> str:
     return ensure_seller_profile(connection, user)
 
 
+# Buyer subscription endpoints use the same verified auth, database connection,
+# and Razorpay client as the existing marketplace API.
+register_buyer_subscription_routes(
+    app,
+    get_connection=get_connection,
+    get_current_user=get_current_user,
+    get_profile_id=get_profile_id,
+    require_razorpay_settings=require_razorpay_settings,
+    razorpay_request=razorpay_request,
+    settings=settings,
+)
+
+
 def require_conversation_participant(
     connection,
     conversation_id: str,
@@ -2876,6 +2908,12 @@ def send_conversation_message(
                     profile_id,
                 )
 
+                quota = consume_buyer_message_quota(
+                    connection,
+                    conversation,
+                    profile_id,
+                )
+
                 message = connection.execute(
                     """
                     INSERT INTO messages (
@@ -2914,7 +2952,8 @@ def send_conversation_message(
                     else None
                 ),
                 "is_mine": True,
-            }
+            },
+            "quota": quota,
         }
 
     except HTTPException:

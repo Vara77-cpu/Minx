@@ -456,8 +456,8 @@ export default function HomePage() {
 
     const allowedTypes = ["image/jpeg", "image/png", "image/webp"];
 
-    if (files.length > 6) {
-      setSellMessage("Choose up to 6 product photos.");
+    if (files.length > 20) {
+      setSellMessage("Choose up to 20 product photos.");
       event.target.value = "";
       return;
     }
@@ -529,9 +529,9 @@ export default function HomePage() {
 
     const description = String(formData.get("description") ?? "").trim();
 
-    if (selectedImages.length < 1 || selectedImages.length > 6) {
+    if (selectedImages.length < 1 || selectedImages.length > 20) {
 
-      setSellMessage("Please select between 1 and 6 product photos.");
+      setSellMessage("Please select between 1 and 20 product photos.");
 
       return;
 
@@ -2098,7 +2098,7 @@ export default function HomePage() {
 
               <label>
 
-                Product photos (1–6)
+                Product photos (1–20)
 
                 <input
                   ref={imageInputRef}
@@ -2111,7 +2111,7 @@ export default function HomePage() {
                 />
 
                 <small>
-                  Choose 1–6 JPG, PNG or WebP photos. Maximum 5 MB per photo and 20 MB combined. The ₹79 advertisement fee is charged once per listing.
+                  Choose 1–20 JPG, PNG or WebP photos. Maximum 5 MB per photo and 20 MB combined. The ₹79 advertisement fee is charged once per listing.
                 </small>
 
                 {imagePreviews.length > 0 && (
