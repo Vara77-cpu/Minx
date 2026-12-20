@@ -129,7 +129,11 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://minx-gxph.vercel.app",
     ],
+    # Allow only this MINX Vercel project and its generated deployment URLs.
+    # This keeps preview deployments working without trusting every vercel.app site.
+    allow_origin_regex=r"^https://minx-gxph(?:-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
